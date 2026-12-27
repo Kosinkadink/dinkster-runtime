@@ -156,6 +156,9 @@ pub struct RankRequest<'a> {
     pub requested: SamplingStrategy,
     /// Attention heads the family's sequence split divides among ranks, if it has one.
     pub sequence_heads: Option<usize>,
+    /// The ranks of a sequence split would round by the rows each holds
+    /// (`dinkster_nn::rounds_activations_by_call`), so the checkpoint gets none.
+    pub rounds_by_share: bool,
     pub steps: usize,
     pub cfg: f32,
     pub has_negative: bool,
@@ -177,6 +180,9 @@ pub enum RankReason {
     NoWindows,
     Controls,
     NoSequenceSplit,
+    /// The checkpoint's layers round by the rows of a call, so ranks that each hold a
+    /// share of the tokens would not compute what one device computes.
+    RoundsByShare,
     PeerAccess { rank: usize },
     Heads { heads: usize, ranks: usize },
     Budget { rank: usize },
@@ -210,6 +216,11 @@ impl std::fmt::Display for RankReason {
             Self::NoWindows => write!(f, "no context windows are set"),
             Self::Controls => write!(f, "sequence splitting does not support control latents"),
             Self::NoSequenceSplit => write!(f, "this model has no sequence split"),
+            Self::RoundsByShare => write!(
+                f,
+                "this checkpoint's FP8 layers round activations by the tokens a GPU holds, \
+                 which a sequence split would change"
+            ),
             Self::PeerAccess { rank } => {
                 write!(f, "GPU {rank} has no usable direct link to the GPUs before it")
             }
@@ -386,6 +397,9 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
     ) -> std::result::Result<(Vec<usize>, Option<RankReason>), RankReason> {
         use RankReason as Reason;
         let heads = request.sequence_heads.ok_or(Reason::NoSequenceSplit)?;
+        if request.rounds_by_share {
+            return Err(Reason::RoundsByShare);
+        }
         if request.windows.is_some() {
             return Err(Reason::WindowsFirst);
         }
@@ -396,15 +410,6 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
             return Err(Reason::OneDevice);
         }
         let ring = matches!(request.requested.mode, MultiGpuDiffusionMode::Ring { .. });
-        // Ulysses saves less of a step than Ring and loses that to a rank that reads
-        // weights again: with one it measured slower than a single device. The devices
-        // with room are granted alike, so the whole model fits all of them or none.
-        if let Some(budgets) = self.budgets.filter(|b| {
-            !request.requested.required && !ring && b.granted[self.roomy[0]] < b.whole
-        }) {
-            let rank = budgets.granted.iter().position(|&bytes| bytes < budgets.whole);
-            return Err(Reason::Budget { rank: rank.unwrap_or(0) });
-        }
         // Sequence splitting needs a direct link in both directions between every pair.
         let linked = (1..self.roomy.len())
             .find(|&next| {
@@ -416,6 +421,21 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
             Some(&rank) => Reason::PeerAccess { rank },
             None => self.outside(),
         };
+        // No memory grant lets a split run without a link, so the link is the reason
+        // when a grant stands in the way as well. The sampler is given no budgets and
+        // names the link too.
+        if linked < 2 && matches!(outside, Reason::PeerAccess { .. }) {
+            return Err(outside);
+        }
+        // Ulysses saves less of a step than Ring and loses that to a rank that reads
+        // weights again: with one it measured slower than a single device. The devices
+        // with room are granted alike, so the whole model fits all of them or none.
+        if let Some(budgets) = self.budgets.filter(|b| {
+            !request.requested.required && !ring && b.granted[self.roomy[0]] < b.whole
+        }) {
+            let rank = budgets.granted.iter().position(|&bytes| bytes < budgets.whole);
+            return Err(Reason::Budget { rank: rank.unwrap_or(0) });
+        }
         // Only Ulysses partitions heads. Ring partitions tokens and pads the tail.
         let ranks = if ring {
             Some(linked).filter(|&n| n >= 2)
@@ -709,6 +729,10 @@ pub struct UniversalMultiGpuEngine {
     adapters: Vec<(crate::DiskSourceStamp, f32)>,
     host_weights: Vec<Arc<dyn dinkster_hal::HostWeightOwner>>,
     family_kind: DiffusionFamilyKind,
+    /// Attention heads the model's sequence split divides among ranks, if it has one.
+    sequence_heads: Option<usize>,
+    /// The ranks of a sequence split would round by the rows each holds.
+    rounds_by_share: bool,
     media_desc: FamilyMediaDescriptor,
     in_channels: usize,
     out_channels: usize,
@@ -800,6 +824,7 @@ impl UniversalMultiGpuEngine {
         let st_meta = SafetensorsFile::open(&path)
             .with_context(|| format!("Failed to inspect {}", path.display()))?;
         let family_kind = detect_diffusion_family(&st_meta)?;
+        let rounds_by_share = dinkster_nn::rounds_activations_by_call(&st_meta)?;
         drop(st_meta);
 
         let (meta_tx, meta_rx) = std::sync::mpsc::channel();
@@ -810,6 +835,7 @@ impl UniversalMultiGpuEngine {
             let model = load_any_diffusion_model(&be, &path)?;
             if rank == 0 {
                 let _ = meta_tx.send((
+                    model.sequence_heads(),
                     model.media_descriptor(),
                     model.in_channels(),
                     model.out_channels(),
@@ -823,10 +849,15 @@ impl UniversalMultiGpuEngine {
                 t0.elapsed().as_secs_f64(),
             ))
         })?;
-        let (media_desc, in_channels, out_channels, secondary_per_t, context_dim, patch_size) =
-            meta_rx
-                .recv()
-                .context("Failed to receive Rank 0 model metadata")?;
+        let (
+            sequence_heads,
+            media_desc,
+            in_channels,
+            out_channels,
+            secondary_per_t,
+            context_dim,
+            patch_size,
+        ) = meta_rx.recv().context("Failed to receive Rank 0 model metadata")?;
         let host_weights = workgroup.with_ranks(|ranks| Ok(distinct_backing(ranks)))?;
 
         Ok(Self {
@@ -834,6 +865,8 @@ impl UniversalMultiGpuEngine {
             adapters: Vec::new(),
             host_weights,
             family_kind,
+            sequence_heads,
+            rounds_by_share,
             media_desc,
             in_channels,
             out_channels,
@@ -1240,7 +1273,8 @@ impl UniversalMultiGpuEngine {
         let strategy: SamplingStrategy = mode.into();
         let request = RankRequest {
             requested: strategy,
-            sequence_heads: self.family_kind.sequence_heads(),
+            sequence_heads: self.sequence_heads,
+            rounds_by_share: self.rounds_by_share,
             steps: sigmas.len().saturating_sub(1),
             cfg: guider.cfg_scale,
             has_negative: neg_cond.is_some(),
@@ -1253,6 +1287,12 @@ impl UniversalMultiGpuEngine {
         self.block_ranges = None;
         let (mut result, cut) = self.workgroup.with_active_ranks(granted, |ranks| {
             let backends: Vec<_> = ranks.iter().map(|r| r.model.backend().clone()).collect();
+            // Only a control the model's sequence split does not run with stops one.
+            let stops = |control| !ranks[0].model.sequence_split_takes(control);
+            let request = match request.requested.mode.is_sequence() {
+                true => RankRequest { controlled: controls.iter().any(stops), ..request },
+                false => request,
+            };
             // The caller's grant already reflects each device's budget.
             let select = |linked: bool| {
                 select_ranks(&request, ranks.len(), None, |a, b| {

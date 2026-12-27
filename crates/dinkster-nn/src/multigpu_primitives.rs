@@ -27,8 +27,10 @@ use crate::{
     pack_combined_linears_col_sharded, pack_linear, pack_linear_row_sharded, BlobSink, DType,
     EpilogueMode, ExecutionContext, InputAct, LinearEncoding, LinearScratch, LinearSpec,
 };
-use anyhow::{bail, Result};
-use dinkster_hal::multigpu::MultiGpuCommClique;
+use anyhow::{bail, Context, Result};
+use dinkster_hal::multigpu::{
+    MultiGpuCommClique, PeerRankFailedError, RankPassGuard, RankRendezvous,
+};
 use dinkster_hal::{d2d_copy_async, CudaBackend, GpuEvent, PinnedHostBuffer};
 use dinkster_kernels::{
     dk_copy_2d_strided_bf16, dk_lse_ring_update_bf16_checked, dk_mgpu_allreduce_1cta_bf16,
@@ -1109,6 +1111,18 @@ use std::sync::Arc;
 // 3. 2D Unified Sequence Parallelism (`Ulysses` x Overlapped `LSE Ring`)
 // ============================================================================
 
+/// One rank's share of a sequence of two streams, such as the text and the image tokens
+/// a model attends over together: see `Usp2dConfig::stream_share`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamShare {
+    /// The tokens of the first stream the rank holds.
+    pub first: std::ops::Range<usize>,
+    /// The tokens of the second stream the rank holds, by their place in that stream.
+    pub second: std::ops::Range<usize>,
+    /// Rows after them that fill the share up to the length every rank runs.
+    pub padding: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Usp2dConfig {
     pub ulysses_degree: usize,
@@ -1154,6 +1168,22 @@ impl Usp2dConfig {
         (s_padded, s_local, s_ring)
     }
 
+    /// The share of `rank` when a sequence of `first` tokens of one stream and then
+    /// `second` tokens of another is divided among the ranks. Every share has the same
+    /// length. The first stream is dealt out as evenly as it goes, earlier ranks taking
+    /// the tokens left over. The second fills each share up, in order, and what the last
+    /// share lacks is padding at its end.
+    pub fn stream_share(&self, first: usize, second: usize, rank: usize) -> StreamShare {
+        let ranks = self.world_size();
+        let local = self.partition_seq(first + second).1;
+        let dealt = |rank: usize| rank * (first / ranks) + rank.min(first % ranks);
+        let first = dealt(rank)..dealt(rank + 1);
+        let room = local.saturating_sub(first.len());
+        let start = (rank * local).saturating_sub(first.start).min(second);
+        let end = (start + room).min(second);
+        StreamShare { first, second: start..end, padding: room - (end - start) }
+    }
+
     /// Minimum `MultiGpuCommClique::large_cap_bytes` needed per rank for `(b, s_global, hq, hkv, head_dim)`.
     pub fn required_large_cap_bytes(
         &self,
@@ -1178,6 +1208,26 @@ impl Usp2dConfig {
         };
         let slot_need = align256(slot_bf16.max(slot_u_out) + 4096).max(ring_pair);
         (self.peer_slots() * slot_need).max(16 << 20)
+    }
+}
+
+/// Dividing two streams among ranks gives every rank a share of the same length that
+/// holds each token of both once, in order, and leaves padding only at the very end.
+#[test]
+fn stream_shares_hold_every_token_once_and_pad_only_the_last() {
+    for (first, second, ranks) in [(7, 15, 2), (7, 15, 3), (7, 15, 4), (12, 36, 4), (512, 1024, 8)] {
+        let config = Usp2dConfig::new(ranks, 1, false).unwrap();
+        let local = config.partition_seq(first + second).1;
+        let shares: Vec<_> = (0..ranks).map(|rank| config.stream_share(first, second, rank)).collect();
+        let (mut at_first, mut at_second) = (0, 0);
+        for (rank, share) in shares.iter().enumerate() {
+            assert_eq!((share.first.start, share.second.start), (at_first, at_second));
+            assert_eq!(share.first.len() + share.second.len() + share.padding, local);
+            assert!(share.padding == 0 || rank == ranks - 1, "{first} {second} {ranks}: {share:?}");
+            assert!(shares[0].first.len() - share.first.len() <= 1);
+            (at_first, at_second) = (share.first.end, share.second.end);
+        }
+        assert_eq!((at_first, at_second), (first, second));
     }
 }
 
@@ -1262,7 +1312,9 @@ pub struct Usp2dAttentionContext<'a> {
     pub acc_lse_f32: *mut f32,
     pub u_attn_bf16: *mut c_void,
     ring_events: Option<(GpuEvent, GpuEvent)>,
-    local_prefix: usize,
+    /// The tokens at the start of each rank's share that are of the first of two
+    /// streams, when keys are handed over in the order of the streams.
+    prefixes: Option<[usize; dinkster_hal::multigpu::MAX_WORKGROUP_RANKS]>,
 }
 
 impl<'a> Usp2dAttentionContext<'a> {
@@ -1305,23 +1357,39 @@ impl<'a> Usp2dAttentionContext<'a> {
                 acc_lse_f32: ws_base.add(layout.off_acc_lse_f32) as *mut f32,
                 u_attn_bf16: ws_base.add(layout.off_u_attn_bf16) as *mut c_void,
                 ring_events,
-                local_prefix: 0,
+                prefixes: None,
             })
         }
     }
 
-    /// Each rank holds a slice of both streams. Noncausal queries can stay in
-    /// rank order, but KV reductions should see the original stream order.
-    pub fn with_split_prefix(mut self, tokens: usize) -> Result<Self> {
+    /// Each rank holds `tokens` of one stream and then tokens of another, and the
+    /// sequence has no padding. See `with_stream_shares`.
+    pub fn with_split_prefix(self, tokens: usize) -> Result<Self> {
         let (padded, local, _) = self.cfg.partition_seq(self.s_global);
-        if self.cfg.ring_degree != 1
-            || self.cfg.p2p_fp8
-            || padded != self.s_global
-            || tokens > local
-        {
-            bail!("Split prefixes require unpadded BF16 Ulysses attention");
+        if padded != self.s_global || tokens > local {
+            bail!("A split prefix of {tokens} tokens needs a sequence without padding");
         }
-        self.local_prefix = tokens;
+        self.with_prefixes(|_| tokens)
+    }
+
+    /// Each rank holds its `Usp2dConfig::stream_share` of a sequence that begins with
+    /// `first` tokens of one stream. Queries stay in rank order, and every head is handed
+    /// its keys and values in the order of the streams, the padding last: the order one
+    /// rank holds them in, so its sums are the sums of one rank.
+    pub fn with_stream_shares(self, first: usize) -> Result<Self> {
+        let (cfg, second) = (self.cfg, self.s_global - first);
+        self.with_prefixes(|rank| cfg.stream_share(first, second, rank).first.len())
+    }
+
+    fn with_prefixes(mut self, prefix: impl Fn(usize) -> usize) -> Result<Self> {
+        if self.cfg.ring_degree != 1 || self.cfg.p2p_fp8 {
+            bail!("Keys are handed over in stream order only by BF16 Ulysses attention");
+        }
+        let mut prefixes = [0; dinkster_hal::multigpu::MAX_WORKGROUP_RANKS];
+        for (rank, tokens) in prefixes.iter_mut().enumerate().take(self.cfg.world_size()) {
+            *tokens = prefix(rank);
+        }
+        self.prefixes = Some(prefixes);
         Ok(self)
     }
 
@@ -1377,7 +1445,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
     if is_causal && uc.cfg.ring_degree > 1 {
         bail!("exec_usp2d_attention_bf16: causal masking with ring_degree > 1 is not yet wired");
     }
-    if is_causal && uc.local_prefix != 0 {
+    if is_causal && uc.prefixes.is_some() {
         bail!("Split prefixes require noncausal attention");
     }
 
@@ -1486,24 +1554,25 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         stream,
                     );
                 };
-                let prefix = uc.local_prefix;
-                if prefix == 0 || prefix == s_local {
+                let Some(prefixes) = uc.prefixes.as_ref().map(|all| &all[..u_deg]) else {
                     scatter(src, &peers, b as i32, s_local as i32);
-                } else {
-                    for bi in 0..b {
-                        for (start, count) in [(0, prefix), (prefix, s_local - prefix)] {
-                            let offset = (bi * s_ring + start * u_deg) * dkv_local * 2;
-                            let mut dst = peers;
-                            for ptr in &mut dst[..u_deg] {
-                                *ptr = ptr.byte_add(offset);
-                            }
-                            scatter(
-                                src.byte_add((bi * sb + start * ss) * 2),
-                                &dst,
-                                1,
-                                count as i32,
-                            );
+                    continue;
+                };
+                // The first stream's tokens of every rank come first, in rank order,
+                // and then the second's.
+                let (own, all) = (prefixes[u_idx], prefixes.iter().sum::<usize>());
+                let before: usize = prefixes[..u_idx].iter().sum();
+                let parts =
+                    [(0, own, before), (own, s_local - own, all + u_idx * s_local - before)];
+                for bi in 0..b {
+                    for (start, count, at) in parts.into_iter().filter(|part| part.1 > 0) {
+                        // The kernel writes a rank's tokens from `u_idx * count` on.
+                        let tokens = (bi * s_ring + at) as isize - (u_idx * count) as isize;
+                        let mut dst = peers;
+                        for ptr in &mut dst[..u_deg] {
+                            *ptr = ptr.wrapping_byte_offset(tokens * (dkv_local * 2) as isize);
                         }
+                        scatter(src.byte_add((bi * sb + start * ss) * 2), &dst, 1, count as i32);
                     }
                 }
             }
@@ -1917,6 +1986,192 @@ pub unsafe fn exec_usp2d_attention_bf16(
         q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b, v_stride_s, out,
         o_stride_b, o_stride_s, b, s_local, hq, hkv, head_dim, is_causal, usp,
     )
+}
+
+/// One rank's part of a sequence-split pass: the tokens it holds and where it meets the
+/// other ranks.
+///
+/// Dropped before `finish`, by an early return or a panic, it marks the rank failed, which
+/// ends the waits of its peers, and drains the rank's device. A rank that holds something
+/// its queued work reads, such as a weight lease, moves this into a binding declared after
+/// it, so the drain comes first.
+pub struct SequenceRank<'a> {
+    pub rank: usize,
+    pub clique: &'a MultiGpuCommClique,
+    pub config: Usp2dConfig,
+    /// Tokens of the whole sequence, without the padding that makes every rank's share
+    /// the same length.
+    pub tokens: usize,
+    rendezvous: &'a RankRendezvous,
+    pass: RankPassGuard<'a>,
+}
+
+impl<'a> SequenceRank<'a> {
+    /// Tokens each rank runs, padding included.
+    pub fn local(&self) -> usize {
+        self.config.partition_seq(self.tokens).1
+    }
+
+    /// The first token of the sequence this rank holds.
+    pub fn first(&self) -> usize {
+        self.rank * self.local()
+    }
+
+    /// How many of this rank's tokens are not padding.
+    pub fn valid(&self) -> usize {
+        self.tokens.saturating_sub(self.first()).min(self.local())
+    }
+
+    /// This rank's share of a sequence of `first` tokens of one stream and then tokens
+    /// of another. Refuses a sequence that leaves a rank without a token of either.
+    pub fn stream_share(&self, first: usize) -> Result<StreamShare> {
+        let second = self.tokens.checked_sub(first).context("Invalid stream length")?;
+        for rank in 0..self.config.world_size() {
+            let share = self.config.stream_share(first, second, rank);
+            if share.first.is_empty() || share.second.is_empty() {
+                bail!(
+                    "{first} and {second} tokens leave one of {} ranks without a token of both",
+                    self.config.world_size()
+                );
+            }
+        }
+        Ok(self.config.stream_share(first, second, self.rank))
+    }
+
+    /// Refuses a sequence so short that a rank would hold padding alone.
+    pub fn ensure_every_rank_holds_tokens(&self) -> Result<()> {
+        let ranks = self.config.world_size();
+        if self.local() * (ranks - 1) >= self.tokens {
+            bail!("{} tokens leave one of {ranks} ranks without a token", self.tokens);
+        }
+        Ok(())
+    }
+
+    /// Returns once every rank has called it, or with an error as soon as one has failed.
+    /// The ranks meet before any of them waits in a kernel for another.
+    pub fn meet(&self) -> Result<()> {
+        self.rendezvous.wait()
+    }
+
+    /// The state this rank's attention exchanges through. It creates the events Ring
+    /// needs, so a rank makes it before it meets the others.
+    pub fn attention<'b>(
+        &self,
+        backend: &'b Arc<CudaBackend>,
+        ws_base: *mut u8,
+        layout: &Usp2dScratchLayout,
+    ) -> Result<Usp2dAttentionContext<'b>>
+    where
+        'a: 'b,
+    {
+        Usp2dAttentionContext::new(
+            self.clique,
+            backend,
+            self.config,
+            self.rank,
+            self.tokens,
+            ws_base,
+            layout,
+        )
+    }
+
+    /// `attention` for a rank that holds its `stream_share` of a sequence that begins
+    /// with `first` tokens of one stream. BF16 Ulysses hands every head its keys in the
+    /// order of the streams, so its sums are the sums of one rank. Ring and FP8 round
+    /// differently from one rank whatever the order, and keep the order of the ranks.
+    pub fn stream_attention<'b>(
+        &self,
+        backend: &'b Arc<CudaBackend>,
+        ws_base: *mut u8,
+        layout: &Usp2dScratchLayout,
+        first: usize,
+    ) -> Result<Usp2dAttentionContext<'b>>
+    where
+        'a: 'b,
+    {
+        let context = self.attention(backend, ws_base, layout)?;
+        if self.config.ring_degree != 1 || self.config.p2p_fp8 {
+            return Ok(context);
+        }
+        context.with_stream_shares(first)
+    }
+
+    /// Ends the rank's pass without the failure signal.
+    pub fn finish(self) {
+        self.pass.finish();
+    }
+}
+
+/// Runs one sequence-split pass over `tokens` tokens and the model's `blocks` blocks:
+/// `run` once for each rank of `clique`, with that rank's lane, on a thread bound to the
+/// rank's device that carries the caller's cancellation probe and attention step. `run`
+/// ends with `SequenceRank::finish`.
+///
+/// The exchange runs attention kernels of its own on shares of the heads and tokens, so
+/// the attention method a schedule asks for cannot run in it. Before any rank starts,
+/// `AttentionStepContext::for_exchange` settles the schedule for every block of the
+/// pass: a preferred method is reported as replaced, a required one fails here, and the
+/// ranks run exact attention in the exchange. Attention a rank runs outside it, as Wan's
+/// over its text and image, keeps the schedule.
+///
+/// Returns what each rank returned, in rank order, for `settle_rank_pass`.
+pub fn run_sequence_ranks<L: Send, T: Send>(
+    clique: &MultiGpuCommClique,
+    config: Usp2dConfig,
+    tokens: usize,
+    blocks: usize,
+    lanes: impl IntoIterator<Item = L>,
+    run: impl Fn(SequenceRank<'_>, L) -> Result<T> + Sync,
+) -> Result<Vec<Result<T>>> {
+    let exchange = if config.ring_degree > 1 { "ring" } else { "ulysses" };
+    let attention_step =
+        crate::current_attention_step_context().for_exchange(blocks, tokens, exchange)?;
+    let rendezvous = RankRendezvous::new(clique.world_size());
+    Ok(std::thread::scope(|s| {
+        let (rendezvous, run) = (&rendezvous, &run);
+        let handles: Vec<_> = lanes
+            .into_iter()
+            .enumerate()
+            .map(|(rank, lane)| {
+                let attention_step = attention_step.clone();
+                let run_rank = move || {
+                    let pass = RankPassGuard::new(clique, rendezvous, rank);
+                    let _attention = attention_step.install();
+                    clique.backend(rank).bind_thread();
+                    run(SequenceRank { rank, clique, config, tokens, rendezvous, pass }, lane)
+                };
+                s.spawn(dinkster_hal::inherit_cancel_probe(run_rank))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| match handle.join() {
+                Ok(result) => result,
+                Err(_) => bail!("A rank of a sequence-split pass panicked"),
+            })
+            .collect()
+    }))
+}
+
+/// What every rank of a pass returned, in rank order, once the ranks have been joined.
+/// When one failed, the group is drained and then `drained` runs, where the caller gives
+/// up scratch that queued work could still have read. The error is the original failure
+/// rather than a peer's notice that it stopped waiting.
+pub fn settle_rank_pass<T>(
+    clique: &MultiGpuCommClique,
+    results: Vec<Result<T>>,
+    drained: impl FnOnce(),
+) -> Result<Vec<T>> {
+    if results.iter().all(Result::is_ok) {
+        return results.into_iter().collect();
+    }
+    clique.reset_sequences_sync()?;
+    drained();
+    let cause = results
+        .into_iter()
+        .filter_map(Result::err)
+        .find(|err| !err.is::<PeerRankFailedError>());
+    Err(cause.unwrap_or_else(|| PeerRankFailedError.into()))
 }
 
 // ============================================================================

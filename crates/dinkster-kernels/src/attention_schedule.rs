@@ -1,5 +1,5 @@
 use super::{AttentionOptions, AttentionPrecisionPolicy as Method, AttentionStepContext};
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Mutex};
 
@@ -167,6 +167,8 @@ impl AttentionSchedule {
 impl AttentionStepContext {
     /// Check the whole logical pass before any rank enters a collective. Local
     /// kernels cannot consume a partial ring or padded rank-local token layout.
+    /// A required method anywhere in the pass refuses it before a block is
+    /// recorded, so the report never lists blocks of a pass that did not run.
     pub fn for_exchange(
         mut self,
         blocks: usize,
@@ -174,18 +176,22 @@ impl AttentionStepContext {
         actual: &'static str,
     ) -> Result<Self> {
         if let Some(plan) = &self.schedule {
-            for block in 0..blocks {
-                let requested = plan.select(&self, block, tokens).policy;
-                let reason = (requested != Method::AutoExact)
-                    .then_some("Sequence exchange requires its own attention kernel");
-                ensure!(
-                    !plan.require || reason.is_none(),
+            let requested: Vec<Method> = (0..blocks)
+                .map(|block| plan.select(&self, block, tokens).policy)
+                .collect();
+            let replaced = |method: &Method| *method != Method::AutoExact;
+            if let Some(block) = requested.iter().position(replaced).filter(|_| plan.require) {
+                bail!(
                     "Required {} cannot run with {} at step {}, block {}",
-                    requested.as_str(),
+                    requested[block].as_str(),
                     actual,
                     self.step_idx,
                     block
                 );
+            }
+            for (block, requested) in requested.into_iter().enumerate() {
+                let reason = replaced(&requested)
+                    .then_some("Sequence exchange requires its own attention kernel");
                 plan.record(&self, block, requested, actual, reason);
             }
             self.site = AttentionSite::Exchange;
@@ -317,6 +323,31 @@ mod tests {
         assert_eq!(at(16, 1, 12288).policy, Method::SageInt8Fp8);
         assert_eq!(at(18, 1, 12288).policy, Method::AutoExact);
         assert!(AttentionSchedule::parse(r#"{"dense":"sol_sparse"}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_exchange_refused_at_a_late_block_records_none_of_its_pass() -> Result<()> {
+        for exchange in ["ring", "ulysses"] {
+            let plan = std::sync::Arc::new(AttentionSchedule::parse(
+                r#"{"dense":"auto_exact", "require":true, "intervals":[
+                    {"start":500,"end":1000,"blocks":[2],"method":"sage2++"}]}"#,
+            )?);
+            let pass = |step| {
+                let mut ctx = AttentionStepContext::new(Method::AutoExact, step, 2);
+                ctx.schedule = Some(plan.clone());
+                ctx.for_exchange(4, 1024, exchange)
+            };
+            pass(0)?;
+            let first_step = plan.report()?;
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&first_step)?;
+            assert_eq!(rows.len(), 4);
+            assert!(rows.iter().all(|row| row["step"] == 0 && row["actual"] == exchange));
+
+            let refused = pass(1).unwrap_err().to_string();
+            assert!(refused.contains("at step 1, block 2"), "{refused}");
+            assert_eq!(plan.report()?, first_step);
+        }
         Ok(())
     }
 }

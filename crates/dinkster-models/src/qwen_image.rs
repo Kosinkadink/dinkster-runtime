@@ -21,6 +21,7 @@ use dinkster_kernels::{
     InputAct,
 };
 use dinkster_nn::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
+use dinkster_nn::multigpu_primitives::{exec_usp2d_attention_bf16, Usp2dScratchLayout};
 use dinkster_nn::orchestrator::{ExactFootprint, ParkableStage};
 use dinkster_nn::window_plan::{
     Canonical5DShape, CompositeWindowPlan, FamilyMediaDescriptor, GpuWindowMergeWorkspace,
@@ -28,7 +29,8 @@ use dinkster_nn::window_plan::{
 };
 use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
-    BlockSpan, BlockStreamer, CarriedBuf, LinearScratch, LinearSpec, ResidentPtrs,
+    BlockSpan, BlockStreamer, CarriedBuf, LinearScratch, LinearSpec, ResidentPtrs, SequenceRank,
+    StreamShare,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
@@ -314,6 +316,16 @@ fn stem_head_capacity(st: &SafetensorsFile, pfx: &str) -> Result<usize> {
     Ok(cap)
 }
 
+/// The attention heads of the checkpoint's blocks and the width of one.
+fn attention_heads(st: &SafetensorsFile, pfx: &str) -> Result<(usize, usize)> {
+    let dim = st.meta(&format!("{pfx}img_in.weight"))?.shape[0];
+    let head_dim = st.meta(&format!("{pfx}transformer_blocks.0.attn.norm_q.weight"))?.shape[0];
+    if head_dim == 0 || dim % head_dim != 0 {
+        bail!("Invalid Qwen-Image dim={dim} / head_dim={head_dim}");
+    }
+    Ok((dim / head_dim, head_dim))
+}
+
 fn block_count(st: &SafetensorsFile, pfx: &str) -> Result<usize> {
     let mut num_layers = 0usize;
     while st.contains(&format!(
@@ -355,6 +367,17 @@ struct QwenImageBlockHookIds {
     img_mlp_2: usize,
     txt_mlp_0: usize,
     txt_mlp_2: usize,
+}
+
+/// One rank's share of the text and image tokens of a forward divided among ranks.
+struct QwenImageShare<'a> {
+    /// Where the rank meets the others before its first block.
+    rank: &'a SequenceRank<'a>,
+    held: StreamShare,
+    /// Text tokens of the whole prompt.
+    text: usize,
+    /// Receives the final layer's BF16 rows for the image tokens the rank holds.
+    rows: &'a mut Vec<u8>,
 }
 
 pub struct QwenImageEngine {
@@ -399,9 +422,10 @@ pub struct QwenImageEngine {
     window_step_idx: usize,
     window_last_t: Option<f32>,
 
-    // RoPE table on the device for `(h_len, w_len, full size, s_txt, y_off_bits, x_off_bits)`.
+    // RoPE table on the device for `(h_len, w_len, full size, s_txt, y_off_bits, x_off_bits)`
+    // and the share of the tokens it covers.
     pe: PassWorkspace,
-    pe_key: Option<(usize, usize, usize, usize, u32, u32)>,
+    pe_key: Option<(usize, usize, usize, usize, u32, u32, Option<(usize, usize, usize, usize)>)>,
 
     scratch: PassWorkspace,
     warmed_sigs: HashSet<u64>,
@@ -445,12 +469,22 @@ impl QwenImageEngine {
     /// Host bytes of the checkpoint's packed weights with none on a device, the part of
     /// them in the transformer blocks, and the largest of those blocks.
     pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        Ok(Self::host_plan(path)?.0)
+    }
+
+    /// What is read of the checkpoint at `path` to plan a sample before it is loaded,
+    /// from one opening of it: `host_weight_capacity`, `num_heads`, the heads a sequence
+    /// split divides among ranks, and whether its ranks round by the rows each holds
+    /// (`dinkster_nn::rounds_activations_by_call`).
+    pub fn host_plan(path: &Path) -> Result<((usize, usize, usize), usize, bool)> {
         let st = SafetensorsFile::open(path)?;
         let pfx = detect_qwen_image_prefix(&st)?;
+        let heads = attention_heads(&st, pfx)?.0;
         let caps = block_capacities(&st, pfx)?;
         let (total, streamed, largest) = crate::host_layout::decoder_capacity(&caps);
         let stem = crate::host_layout::mapped_blocks(&[stem_head_capacity(&st, pfx)?]);
-        Ok((stem + total, streamed, largest))
+        let by_share = dinkster_nn::rounds_activations_by_call(&st)?;
+        Ok(((stem + total, streamed, largest), heads, by_share))
     }
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
@@ -512,14 +546,7 @@ impl QwenImageEngine {
         }
         let dim = img_in.out_features;
         let in_channels = img_in.in_features / (patch_size * patch_size);
-
-        let head_dim = st
-            .meta(&format!("{pfx}transformer_blocks.0.attn.norm_q.weight"))?
-            .shape[0];
-        if head_dim == 0 || dim % head_dim != 0 {
-            bail!("Invalid Qwen-Image dim={dim} / head_dim={head_dim}");
-        }
-        let num_heads = dim / head_dim;
+        let (num_heads, head_dim) = attention_heads(st, pfx)?;
 
         let joint_attention_dim = txt_in.in_features;
         let out_channels = proj_out.out_features / (patch_size * patch_size);
@@ -976,6 +1003,7 @@ impl QwenImageEngine {
         s_txt: usize,
         y_patch_off: f32,
         x_patch_off: f32,
+        held: Option<&StreamShare>,
     ) -> Result<*const f32> {
         let key = (
             h_len,
@@ -984,6 +1012,7 @@ impl QwenImageEngine {
             s_txt,
             y_patch_off.to_bits(),
             x_patch_off.to_bits(),
+            held.map(|held| (held.first.start, held.second.start, held.second.len(), held.padding)),
         );
         // Taken back before the key is trusted: a table that gave way while idle is gone.
         if !self.pe.mem.take_active() {
@@ -993,27 +1022,32 @@ impl QwenImageEngine {
             return Ok(self.pe.mem.as_ptr() as *const f32);
         }
 
-        let s_img = h_len * w_len;
+        // The tokens the table covers: all of them, or the `s_txt` text tokens and the
+        // image tokens a rank holds, by their places in the prompt and the image. A
+        // rank's padding is not rotated.
+        let (txt_first, img_first, img_held, s_img) = match held {
+            Some(held) => {
+                (held.first.start, held.second.start, held.second.len(), held.second.len() + held.padding)
+            }
+            None => (0, 0, h_len * w_len, h_len * w_len),
+        };
         let s_tot = s_txt + s_img;
         let mut ids = vec![0.0f32; s_tot * 3];
 
         // `txt_start = max(full_w_len // 2, full_h_len // 2)` -> `txt_ids[t] = (txt_start + t, txt_start + t, txt_start + t)`
         let txt_start = (full_w_len / 2).max(full_h_len / 2) as f32;
         for t in 0..s_txt {
-            let v = txt_start + (t as f32);
+            let v = txt_start + ((txt_first + t) as f32);
             ids[t * 3] = v;
             ids[t * 3 + 1] = v;
             ids[t * 3 + 2] = v;
         }
         let h_center = (full_h_len / 2) as f32;
         let w_center = (full_w_len / 2) as f32;
-        for hp in 0..h_len {
-            for wp in 0..w_len {
-                let row = s_txt + hp * w_len + wp;
-                ids[row * 3] = 0.0;
-                ids[row * 3 + 1] = y_patch_off + (hp as f32) - h_center;
-                ids[row * 3 + 2] = x_patch_off + (wp as f32) - w_center;
-            }
+        for token in img_first..img_first + img_held {
+            let (hp, wp, row) = (token / w_len, token % w_len, s_txt + token - img_first);
+            ids[row * 3 + 1] = y_patch_off + (hp as f32) - h_center;
+            ids[row * 3 + 2] = x_patch_off + (wp as f32) - w_center;
         }
 
         let pe_f32 = build_comfy_embed_nd_2x2_f32(&ids, s_tot, &self.axes_dim, self.theta);
@@ -1231,6 +1265,7 @@ impl QwenImageEngine {
             y_patch_off,
             x_patch_off,
             BlockSpan::whole(),
+            None,
         )
     }
 
@@ -1287,6 +1322,7 @@ impl QwenImageEngine {
             0.0,
             0.0,
             span,
+            None,
         )
     }
 
@@ -1350,11 +1386,15 @@ impl QwenImageEngine {
         y_patch_off: f32,
         x_patch_off: f32,
         span: BlockSpan<'_>,
+        share: Option<QwenImageShare<'_>>,
     ) -> Result<()> {
         let window = self.streamer.block_window();
         span.blocks(window.clone(), self.num_layers)?;
         let BlockSpan { receive, hand_on } = span;
         if window.is_some() {
+            if share.is_some() {
+                bail!("a block window and sequence splitting cannot be combined");
+            }
             self.refuse_what_a_block_window_cannot_carry()?;
         }
         // Pinned before the scratch allocation, which may ask idle weights for memory.
@@ -1362,7 +1402,11 @@ impl QwenImageEngine {
         let p = self.patch_size;
         let h_len = (h_orig + (p / 2)) / p;
         let w_len = (w_orig + (p / 2)) / p;
-        let s_img = h_len * w_len;
+        // The image's tokens, and the ones this forward runs: all of them, or a rank's
+        // share with the padding that fills it up.
+        let s_img_all = h_len * w_len;
+        let held = share.as_ref().map(|share| share.held.clone());
+        let s_img = held.as_ref().map_or(s_img_all, |held| held.second.len() + held.padding);
         let s_tot = s_txt + s_img;
         let d = self.dim;
         let ffn = self.mlp_hidden_dim;
@@ -1376,6 +1420,7 @@ impl QwenImageEngine {
             s_txt,
             y_patch_off,
             x_patch_off,
+            held.as_ref(),
         )?;
         let align = |v: usize| (v + 255) & !255;
 
@@ -1388,8 +1433,9 @@ impl QwenImageEngine {
         cur += align(b * s_img * d * 2);
         let off_txt = cur;
         cur += align(b * s_txt * d * 2);
+        // Patches of the whole image, whichever of them this forward embeds.
         let off_patch_in = cur;
-        cur += align(b * s_img * self.img_in.in_features * 2);
+        cur += align(b * s_img_all * self.img_in.in_features * 2);
         let off_t_sin = cur;
         cur += align(b * 256 * 2);
         let off_temb = cur;
@@ -1452,8 +1498,22 @@ impl QwenImageEngine {
             .as_ref()
             .map(|h| h.scratch_bytes_for_rows(max_rows))
             .unwrap_or(4096);
+        // What the ranks of a sequence split exchange attention through.
+        let usp_layout = share.as_ref().map(|share| {
+            let tokens = share.text + s_img_all;
+            let layout =
+                Usp2dScratchLayout::plan(cur, share.rank.config, b, tokens, self.num_heads, self.head_dim);
+            cur = align(cur) + layout.total_bytes;
+            layout
+        });
 
         let s_base = self.ensure_scratch(cur)?;
+        let usp = match (&share, &usp_layout) {
+            (Some(share), Some(layout)) => {
+                Some(share.rank.stream_attention(&self.backend, s_base, layout, share.text)?)
+            }
+            _ => None,
+        };
         let stem_base = stem[0];
         let stream = self.backend.compute_stream();
         let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
@@ -1497,12 +1557,26 @@ impl QwenImageEngine {
                 stream,
             );
 
+            // A rank embeds the image tokens it holds. Its padding is zeros, so what it
+            // computes for it is the same in every pass.
+            let (img_first, img_rows) = match &held {
+                Some(held) => (held.second.start, held.second.len()),
+                None => (0, b * s_img),
+            };
+            if img_rows < b * s_img {
+                dinkster_hal::memset_async(
+                    (img_buf as *mut u8).add(img_rows * d * 2) as *mut c_void,
+                    0,
+                    (b * s_img - img_rows) * d * 2,
+                    stream,
+                )?;
+            }
             exec_linear(
                 &self.backend,
                 &self.img_in,
                 stem_base,
-                s_base.add(off_patch_in) as *const c_void,
-                b * s_img,
+                s_base.add(off_patch_in + img_first * self.img_in.in_features * 2) as *const c_void,
+                img_rows,
                 DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
@@ -1675,7 +1749,10 @@ impl QwenImageEngine {
             | ((s_txt as u64) << 28)
             | ((h_len as u64) << 14)
             | (w_len as u64);
-        let graph_sig = if !has_ctrl && self.warmed_sigs.contains(&sig) {
+        // The blocks of a sequence split exchange attention through memory of this pass,
+        // which a recorded graph would not follow.
+        let replays = !has_ctrl && share.is_none();
+        let graph_sig = if replays && self.warmed_sigs.contains(&sig) {
             Some(sig)
         } else {
             None
@@ -1711,8 +1788,16 @@ impl QwenImageEngine {
             (std::ptr::null_mut(), std::ptr::null_mut())
         };
 
+        let meets = share.as_ref().map(|share| share.rank);
+        let mut met = false;
         self.streamer
             .run_all(graph_sig, |block_idx, blk_gpu_ptr, be| {
+                if let (false, Some(rank)) = (met, meets) {
+                    // Every rank has its memory, its weights and the events it exchanges
+                    // through before one waits in a kernel for another.
+                    rank.meet()?;
+                    met = true;
+                }
                 let b_stream = be.compute_stream();
                 let blk_u8 = blk_gpu_ptr as *const u8;
                 let blk = &blocks_ref[block_idx];
@@ -1966,7 +2051,27 @@ impl QwenImageEngine {
                         b_stream,
                     );
                 }
-                if !ran_pv {
+                if let Some(usp) = &usp {
+                    exec_usp2d_attention_bf16(
+                        joint_q_ptr.cast(),
+                        s_tot * d,
+                        d,
+                        joint_k_ptr.cast(),
+                        s_tot * d,
+                        d,
+                        joint_v_ptr.cast(),
+                        s_tot * d,
+                        d,
+                        attn_cat_ptr.cast(),
+                        b,
+                        s_tot,
+                        num_heads,
+                        num_heads,
+                        head_dim,
+                        false,
+                        Some(usp),
+                    )?;
+                } else if !ran_pv {
                     let _sink_hint = dinkster_kernels::AttentionSinkHintGuard::new(s_txt as u32);
                     dinkster_nn::runtime_ext::flash_attn_bf16_pag_aware(
                         joint_q_ptr as *const c_void,
@@ -2361,7 +2466,7 @@ impl QwenImageEngine {
                 Ok(())
             })?;
 
-        if !has_ctrl {
+        if replays {
             self.warmed_sigs.insert(sig);
         }
 
@@ -2454,14 +2559,37 @@ impl QwenImageEngine {
             )?;
         }
 
+        if let Some(QwenImageShare { held, rows, .. }) = share {
+            // The rows of the image tokens the rank holds, for the first rank to join.
+            rows.resize(held.second.len() * self.proj_out.out_features * 2, 0);
+            self.scratch.mem.copy_to_host_async(off_proj_out, rows.as_mut_slice(), stream)?;
+            return self.backend.sync_compute();
+        }
+        self.unpatchify_final_rows(proj_out_ptr, out_dev, out_dtype, b, h_orig, w_orig);
+        Ok(())
+    }
+
+    /// Writes the latent `[b, out_channels, h, w]` whose final layer rows are at
+    /// `rows_bf16_dev`.
+    unsafe fn unpatchify_final_rows(
+        &self,
+        rows_bf16_dev: *const c_void,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        h_orig: usize,
+        w_orig: usize,
+    ) {
+        let p = self.patch_size;
+        let tokens = ((h_orig + p / 2) / p) * ((w_orig + p / 2) / p);
         let out_code = match out_dtype {
             DType::BF16 => 1,
             DType::F16 => 2,
             _ => 0,
         };
         dk_unpatchify_3d_from_bf16(
-            proj_out_ptr,
-            (s_img * self.proj_out.out_features) as i64,
+            rows_bf16_dev,
+            (tokens * self.proj_out.out_features) as i64,
             out_dev,
             b as i32,
             self.out_channels as i32,
@@ -2473,8 +2601,123 @@ impl QwenImageEngine {
             p as i32,
             0, // `(C, pH, pW)` order
             out_code,
-            stream,
+            self.backend.compute_stream(),
         );
+    }
+
+    /// One rank's part of a prediction for one image whose text and image tokens are
+    /// divided among the ranks of `rank.clique`. `held` is the rank's
+    /// `SequenceRank::stream_share` of a prompt of `text` tokens, and
+    /// `context_bf16_dev` holds the text tokens of that share. The rank embeds the
+    /// tokens it holds, runs every block on them with attention exchanged through
+    /// `rank`, and applies the final layer. Returns its BF16 rows for the image tokens
+    /// the rank holds, for `unpatchify_sequence_rows`.
+    ///
+    /// # Safety
+    /// The pointers are on this engine's device and hold what the lengths say.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn forward_sequence_rank(
+        &mut self,
+        rank: SequenceRank<'_>,
+        held: StreamShare,
+        text: usize,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        timesteps_host: &[f32],
+        context_bf16_dev: *const c_void,
+        h_orig: usize,
+        w_orig: usize,
+    ) -> Result<Vec<u8>> {
+        if !Arc::ptr_eq(&self.backend, rank.clique.backend(rank.rank)) {
+            bail!("Qwen-Image rank {} does not run on its rank's device", rank.rank);
+        }
+        let p = self.patch_size;
+        let (h_len, w_len) = ((h_orig + p / 2) / p, (w_orig + p / 2) / p);
+        if rank.tokens != text + h_len * w_len {
+            bail!(
+                "The ranks divide {} tokens and the prompt and image have {}",
+                rank.tokens,
+                text + h_len * w_len
+            );
+        }
+        if !self.num_heads.is_multiple_of(rank.config.ulysses_degree) {
+            bail!(
+                "{} attention heads do not divide among {} ranks",
+                self.num_heads,
+                rank.config.ulysses_degree
+            );
+        }
+        // Each of these reads tokens another rank holds or stands in for the attention
+        // the ranks exchange.
+        let refused = [
+            (self.hook_rt.is_some(), "adapter hooks"),
+            (!self.window_layers.is_empty(), "context windows"),
+            (self.pv_skip_eps.is_some(), "PV-skip attention"),
+            (self.streamer.block_window().is_some(), "a model limited to a block window"),
+            (
+                self.control_slots.iter().any(Option::is_some)
+                    || self.modulated_control_ops.iter().any(|ops| !ops.is_empty())
+                    || !self.blockwise_hooks.is_empty(),
+                "control residuals",
+            ),
+        ];
+        if let Some((_, what)) = refused.iter().find(|(set, _)| *set) {
+            bail!("Qwen-Image sequence splitting does not support {what}");
+        }
+        if self.parked {
+            self.resume_on_gpu(0)?;
+        }
+        // A rank that fails drains its device before others may take its weights: until
+        // its peers learn of it, queued work can wait on them and reads these addresses.
+        let _stem = self.stem_head.hold_all()?;
+        let _blocks = self.streamer.hold_addresses();
+        let mut rows = Vec::new();
+        let s_txt = held.first.len();
+        self.forward_tile(
+            x_dev,
+            x_dtype,
+            timesteps_host,
+            context_bf16_dev,
+            s_txt,
+            std::ptr::null_mut(),
+            DType::F32,
+            1,
+            h_orig,
+            w_orig,
+            h_len,
+            w_len,
+            0.0,
+            0.0,
+            BlockSpan::whole(),
+            Some(QwenImageShare { rank: &rank, held, text, rows: &mut rows }),
+        )?;
+        // A request can arrive while the last queued blocks run on the device.
+        self.backend.check_cancelled()?;
+        rank.finish();
+        Ok(rows)
+    }
+
+    /// Writes the latent `[1, out_channels, h, w]` to `out_dev` from the rows the ranks
+    /// of a sequence-split forward returned, joined in rank order.
+    ///
+    /// # Safety
+    /// `out_dev` is on this engine's device and holds the latent in `out_dtype`.
+    pub unsafe fn unpatchify_sequence_rows(
+        &mut self,
+        rows_bf16: &[u8],
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        h_orig: usize,
+        w_orig: usize,
+    ) -> Result<()> {
+        let p = self.patch_size;
+        let tokens = ((h_orig + p / 2) / p) * ((w_orig + p / 2) / p);
+        if rows_bf16.len() != tokens * self.proj_out.out_features * 2 {
+            bail!("The ranks returned {} bytes of rows for {tokens} tokens", rows_bf16.len());
+        }
+        let rows_dev = self.ensure_scratch(rows_bf16.len())?;
+        self.scratch.mem.copy_from_host_async(0, rows_bf16, self.backend.compute_stream())?;
+        self.unpatchify_final_rows(rows_dev as *const c_void, out_dev, out_dtype, 1, h_orig, w_orig);
         Ok(())
     }
 

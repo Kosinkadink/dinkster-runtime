@@ -145,15 +145,6 @@ impl DiffusionFamilyKind {
         )
     }
 
-    /// Attention heads the family's `sequence_velocity` divides among ranks. A family
-    /// without one has no sequence split to select.
-    pub fn sequence_heads(self) -> Option<usize> {
-        match self {
-            Self::MiniMaxH3 => Some(crate::minimax_h3::NUM_HEADS),
-            _ => None,
-        }
-    }
-
     /// Whether the family has a forward over a span of blocks, which a weights split
     /// runs on each device.
     pub fn splits_blocks(self) -> bool {
@@ -1117,6 +1108,19 @@ impl CondDeviceCache {
         vals: &ConditioningBuffer,
     ) -> Result<(*const c_void, u64)> {
         let fp = vals.fingerprint();
+        Self::ensure_bf16_values(backend, slot_fp, slot_len, slot_vmm, vals, fp)
+    }
+
+    /// `vals` on the device as BF16, uploaded when the slot does not hold the values
+    /// `fp` names.
+    fn ensure_bf16_values(
+        backend: &Arc<CudaBackend>,
+        slot_fp: &mut u64,
+        slot_len: &mut usize,
+        slot_vmm: &mut Option<ManagedWorkspace>,
+        vals: &[f32],
+        fp: u64,
+    ) -> Result<(*const c_void, u64)> {
         let ws = slot_vmm.get_or_insert_with(|| ManagedWorkspace::new(backend));
         // A new address means the slot gave way or was replaced, and its contents are gone.
         let moved = ws.fit((vals.len() * 2).max(256))?;
@@ -1129,6 +1133,43 @@ impl CondDeviceCache {
             *slot_len = vals.len();
         }
         Ok((ws.as_ptr(), fp))
+    }
+
+    /// Tokens `tokens` of the text of `cond` on the device, and its pooled vector: what
+    /// one rank of a sequence split holds of a prompt. The slice is read from the
+    /// prompt's own buffer, so the host keeps no second copy of it.
+    fn ensure_text_tokens(
+        &mut self,
+        backend: &Arc<CudaBackend>,
+        cond: &DiffusionConditioning,
+        tokens: std::ops::Range<usize>,
+    ) -> Result<(*const c_void, *const c_void)> {
+        let width = cond.context_f32.len() / (cond.b_ctx.max(1) * cond.s_txt.max(1));
+        let slice = &cond.context_f32[tokens.start * width..tokens.end * width];
+        let whole = cond.context_f32.fingerprint();
+        let fp = crate::conditioning_key(&[whole, tokens.start as u64, tokens.end as u64]);
+        let (text, _) = Self::ensure_bf16_values(
+            backend,
+            &mut self.ctx_fp,
+            &mut self.ctx_len,
+            &mut self.ctx_vmm,
+            slice,
+            fp,
+        )?;
+        let pooled = match &cond.pooled_f32 {
+            Some(pooled) => {
+                Self::ensure_bf16_slot(
+                    backend,
+                    &mut self.pooled_fp,
+                    &mut self.pooled_len,
+                    &mut self.pooled_vmm,
+                    pooled,
+                )?
+                .0
+            }
+            None => std::ptr::null(),
+        };
+        Ok((text, pooled))
     }
 
     fn ensure_cond(
@@ -1319,6 +1360,19 @@ pub trait DiffusionModel: ParkableStage + Send + std::any::Any {
             Some(Declared::Present(owners)) => owners,
             Some(Declared::Absent(_)) | None => Vec::new(),
         }
+    }
+
+    /// Attention heads `sequence_velocity` divides among ranks, or `None` for a model
+    /// that has no sequence split to select.
+    fn sequence_heads(&self) -> Option<usize> {
+        None
+    }
+
+    /// Whether the model's sequence split runs with `control` attached. A split divides
+    /// the tokens among ranks, so it takes a control that changes nothing they divide,
+    /// and by default none.
+    fn sequence_split_takes(&self, _control: &ControlSlotSpec) -> bool {
+        false
     }
 
     fn sequence_velocity<'a>(
@@ -1590,17 +1644,26 @@ impl ReusableHostIo {
         x_f32: &[f32],
         out_elems: usize,
     ) -> Result<(*const c_void, *mut c_void)> {
+        Ok((self.input(backend, x_f32)?, self.output(backend, out_elems)?))
+    }
+
+    /// Room on the device for `out_elems` values that `finish` reads back.
+    fn output(&mut self, backend: &Arc<CudaBackend>, out_elems: usize) -> Result<*mut c_void> {
+        let ov = self
+            .out_vmm
+            .get_or_insert_with(|| ManagedWorkspace::new(backend));
+        ov.fit((out_elems * 4).max(256))?;
+        Ok(ov.ptr_offset(0))
+    }
+
+    /// Uploads `x_f32` for a pass that writes its output elsewhere.
+    fn input(&mut self, backend: &Arc<CudaBackend>, x_f32: &[f32]) -> Result<*const c_void> {
         let iv = self
             .in_vmm
             .get_or_insert_with(|| ManagedWorkspace::new(backend));
         iv.fit((x_f32.len() * 4).max(256))?;
         iv.copy_from_host_async(0, bytemuck::cast_slice(x_f32), backend.compute_stream())?;
-        let in_ptr = iv.as_ptr();
-        let ov = self
-            .out_vmm
-            .get_or_insert_with(|| ManagedWorkspace::new(backend));
-        ov.fit((out_elems * 4).max(256))?;
-        Ok((in_ptr, ov.ptr_offset(0)))
+        Ok(iv.as_ptr())
     }
 
     fn finish(&self, backend: &Arc<CudaBackend>, out_elems: usize) -> Result<Vec<f32>> {
@@ -1998,6 +2061,15 @@ pub fn sample_diffusion_model_dual_f32(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// How `ranks` ranks divide a sequence for the split `mode` names: Ring divides the
+/// tokens, and the other sequence split divides the heads.
+pub fn sequence_config(mode: MultiGpuDiffusionMode, ranks: usize) -> Result<dinkster_nn::Usp2dConfig> {
+    match mode {
+        MultiGpuDiffusionMode::Ring { fp8 } => dinkster_nn::Usp2dConfig::new(1, ranks, fp8),
+        _ => dinkster_nn::Usp2dConfig::new(ranks, 1, false),
+    }
+}
+
 fn sample_with_ranks(
     model: &mut dyn DiffusionModel,
     peers: &mut [&mut dyn DiffusionModel],
@@ -2417,11 +2489,7 @@ fn sample_with_ranks(
         let conditions: Vec<_> = std::iter::once(pos_cond)
             .chain(tagged_neg.as_ref())
             .collect();
-        let ranks = peers.len() + 1;
-        let config = match mode {
-            MultiGpuDiffusionMode::Ring { fp8 } => dinkster_nn::Usp2dConfig::new(1, ranks, fp8)?,
-            _ => dinkster_nn::Usp2dConfig::new(ranks, 1, false)?,
-        };
+        let config = sequence_config(mode, peers.len() + 1)?;
         model.sequence_velocity(peers, config, shape, eff_aud_t, &conditions)?
     } else if mode == MultiGpuDiffusionMode::Blocks {
         let run = blocks.context("A weights split samples through UniversalMultiGpuEngine::sample_f32")?;

@@ -7,6 +7,7 @@ fn request(requested: &str, heads: Option<usize>, cfg: f32) -> RankRequest<'stat
     RankRequest {
         requested: SamplingStrategy::parse(requested).unwrap(),
         sequence_heads: heads,
+        rounds_by_share: false,
         steps: 3,
         cfg,
         has_negative: true,
@@ -99,6 +100,24 @@ fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
         chosen(&ulysses, 2, unlinked),
         ("single", 1, "GPU 1 has no usable direct link to the GPUs before it; each step needs one prediction".into())
     );
+
+    // A checkpoint whose ranks would each round on a scale of their own gets no sequence
+    // split, whatever the devices: a preference runs what the sample otherwise would and
+    // says why, and a requirement fails. Its other splits are as any checkpoint's.
+    let rounding = |split, cfg| RankRequest { rounds_by_share: true, ..request(split, H3_HEADS, cfg) };
+    let rounds = "this checkpoint's FP8 layers round activations by the tokens a GPU holds, \
+                  which a sequence split would change";
+    assert_eq!(
+        chosen(&rounding("sequence", 1.0), 2, all),
+        ("single", 1, format!("{rounds}; each step needs one prediction"))
+    );
+    assert_eq!(
+        chosen(&rounding("ring", 2.0), 4, unlinked),
+        ("guidance", 2, format!("{rounds}; split CFG uses two GPUs"))
+    );
+    let required = select_ranks(&rounding("require:sequence", 1.0), 2, None, all).unwrap_err();
+    assert_eq!(required.to_string(), format!("Cannot run required GPU strategy sequence: {rounds}"));
+    assert_eq!(chosen(&rounding("guidance", 2.0), 2, all), ("guidance", 2, String::new()));
 
     let controlled = RankRequest { controlled: true, ..request("ring", H3_HEADS, 2.0) };
     assert_eq!(
@@ -231,6 +250,11 @@ fn the_devices_with_room_for_the_model_run_a_sample_whatever_order_they_are_offe
     // GPU back to CFG without it.
     assert_eq!(placed(&ulysses, &[100, 400], all), ("sequence", vec![0, 1], String::new()));
     assert_eq!(placed(&ulysses, &[50, 50], all), ("guidance", vec![0, 1], small(0)));
+    // Without a link no grant lets it run, so the link is the reason when both stand in
+    // the way, as it is for the sampler, which selects without budgets.
+    let unlinked = "GPU 1 has no usable direct link to the GPUs before it";
+    assert_eq!(placed(&ulysses, &[50, 50], |_, _| false), ("guidance", vec![0, 1], unlinked.into()));
+    assert_eq!(chosen(&ulysses, 2, |_, _| false), ("guidance", 2, unlinked.into()));
     assert_eq!(placed(&ulysses, &[99, 400], all), ("single", vec![1], small(0)));
     assert_eq!(placed(&ulysses, &[400, 99], all), ("single", vec![0], small(1)));
     assert_eq!(placed(&ulysses, &[100, 99, 100], all), ("sequence", vec![0, 2], small(1)));
@@ -439,6 +463,9 @@ impl BlockRanks for RankStages<'_> {
     fn idle(&mut self, _: usize) {}
 }
 
+/// The kind of control the sequence split of a `Rank` runs with.
+const JOINS_CHANNELS: &str = "joins channels";
+
 impl ManagedResources for Rank {
     fn declaration() -> Declaration {
         UnifiedMiniMaxH3Model::declaration()
@@ -506,6 +533,10 @@ impl DiffusionModel for Rank {
 
     fn leave_workspace_idle(&mut self) {
         self.active = false;
+    }
+
+    fn sequence_split_takes(&self, control: &ControlSlotSpec) -> bool {
+        control.kind_override.as_deref() == Some(JOINS_CHANNELS)
     }
 
     fn sequence_velocity<'a>(
@@ -719,6 +750,8 @@ fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
         host_weights: Vec::new(),
         adapters: Vec::new(),
         family_kind: DiffusionFamilyKind::Flux1,
+        sequence_heads: None,
+        rounds_by_share: false,
         media_desc: FamilyMediaDescriptor::flux_mmdit(),
         in_channels: 2,
         out_channels: 2,
@@ -829,6 +862,7 @@ fn guidance_preserves_both_streams_on_one_and_two_workers() -> Result<()> {
     for workers in [1, 2] {
         let mut group = engine(workers)?;
         group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+        group.sequence_heads = H3_HEADS;
         group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
         group.secondary_per_t = (2, 1);
         let eval = |audio: &[f32]| {
@@ -1046,6 +1080,7 @@ fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
 fn request_controls_use_only_granted_ranks_and_clear_on_partial_failure() -> Result<()> {
     let mut group = engine(2)?;
     group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    group.sequence_heads = H3_HEADS;
     group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
     group.secondary_per_t = (2, 1);
     let cond = DiffusionConditioning::default();
@@ -1075,11 +1110,55 @@ fn request_controls_use_only_granted_ranks_and_clear_on_partial_failure() -> Res
     Ok(())
 }
 
+/// A control stops a requested sequence split unless the model's split runs with it. The
+/// ranks of this group have no link between them, so no split runs here: the reason a
+/// sample gives for running on one rank says which check stopped it.
+#[test]
+fn a_sequence_split_runs_with_the_controls_its_model_takes_and_no_others() -> Result<()> {
+    let mut group = engine(2)?;
+    group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    group.sequence_heads = H3_HEADS;
+    group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
+    group.secondary_per_t = (2, 1);
+    let cond = DiffusionConditioning::default();
+    let mut chosen = |controls: &[ControlSlotSpec]| {
+        let mut chosen = None;
+        let _ = group.sample_f32(
+            &[0, 1],
+            MultiGpuDiffusionMode::Sequence,
+            &CFGGuider { cfg_scale: 1., sampler: SamplerKind::Euler, ..Default::default() },
+            vec![0.4; 24],
+            vec![-0.2; 32],
+            DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2),
+            16,
+            &[1., 0.],
+            &cond,
+            None,
+            &[],
+            controls,
+            |ranks, split, reason| {
+                chosen = Some((ranks, split.to_string(), reason.to_string()));
+                Ok(())
+            },
+        );
+        chosen.expect("the sample was dispatched")
+    };
+    let joins = ControlSlotSpec { kind_override: Some(JOINS_CHANNELS.into()), ..Default::default() };
+    let unlinked = "GPU 1 has no usable direct link to the GPUs before it";
+    assert!(chosen(&[]).2.starts_with(unlinked));
+    assert!(chosen(&[joins.clone()]).2.starts_with(unlinked));
+    let (ranks, split, reason) = chosen(&[joins, ControlSlotSpec::default()]);
+    assert_eq!((ranks, split.as_str()), (1, "single"));
+    assert!(reason.starts_with("sequence splitting does not support control latents"), "{reason}");
+    Ok(())
+}
+
 /// The second rank of this group cannot take a control, which shows whether it ran.
 #[test]
 fn a_sample_runs_on_the_ranks_it_names_and_no_others() -> Result<()> {
     let mut group = engine(3)?;
     group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    group.sequence_heads = H3_HEADS;
     group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
     group.secondary_per_t = (2, 1);
     let cond = DiffusionConditioning::default();
@@ -1126,6 +1205,7 @@ fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<
     let _device = dinkster_hal::device_test_guard();
     let mut group = engine(4)?;
     group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    group.sequence_heads = H3_HEADS;
     group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
     group.secondary_per_t = (2, 1);
     let cond = DiffusionConditioning::default();
@@ -1192,6 +1272,7 @@ fn resident_and_borrowed_ranks_preserve_temporal_windows_and_carry() -> Result<(
     let _device = dinkster_hal::device_test_guard();
     let mut resident = engine(2)?;
     resident.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    resident.sequence_heads = H3_HEADS;
     resident.media_desc = FamilyMediaDescriptor::minimax_h3_av();
     resident.secondary_per_t = (2, 1);
     let backend = CudaBackend::open_kind(dinkster_hal::BackendKind::Cpu, 0, usize::MAX)?;

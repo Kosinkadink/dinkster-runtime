@@ -437,7 +437,8 @@ fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
         .transpose()?;
     let request = RankRequest {
         requested: SamplingStrategy::parse(sample.strategy)?,
-        sequence_heads: traits.family.sequence_heads(),
+        sequence_heads: traits.sequence_heads,
+        rounds_by_share: traits.rounds_by_share,
         steps,
         cfg,
         has_negative: runs_negative(cfg),
@@ -456,17 +457,17 @@ fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
 }
 
 fn sampling_devices(spec: RankSpec) -> Result<Planned> {
-    let mut sampled = spec.weights.iter().filter_map(WeightSpec::sampling);
-    let (Some(traits), None) = (sampled.next(), sampled.next()) else {
-        anyhow::bail!("Expected the weights of one diffusion model");
-    };
     // What a rank maps does not depend on the schedule: rows computed for one stay on
     // the host.
-    let mut whole = 0;
+    let (mut whole, mut sampled) = (0, Vec::new());
     for weights in &spec.weights {
-        let demand = weights.demand(None)?;
+        let (demand, traits) = weights.planned(None)?;
         whole += demand.streamed + demand.factors;
+        sampled.extend(traits);
     }
+    let (Some(traits), None) = (sampled.pop(), sampled.pop()) else {
+        anyhow::bail!("Expected the weights of one diffusion model");
+    };
     let positive = |shape: &&Vec<usize>| shape.iter().all(|&n| n > 0);
     let shape = match spec.shapes.first().filter(positive).map(Vec::as_slice) {
         Some(&[b, c, h, w]) => DiffusionTensorShape::bchw(b, c, h, w),
@@ -548,8 +549,15 @@ pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
     let result = parse_window_spec(windows).and_then(|windows| {
         let family = DiffusionFamilyKind::MiniMaxH3;
         let media = dinkster_nn::window_plan::FamilyMediaDescriptor::minimax_h3_av();
+        let sequence_heads = Some(dinkster_models::minimax_h3::NUM_HEADS);
         let planned = plan_ranks(PlannedSample {
-            traits: SamplingTraits { family, media, controlled },
+            traits: SamplingTraits {
+                family,
+                media,
+                sequence_heads,
+                rounds_by_share: false,
+                controlled,
+            },
             shape: DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
             secondary: audio_frames,
             windows,

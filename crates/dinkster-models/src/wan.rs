@@ -37,6 +37,7 @@ use dinkster_nn::{
     estimate_packed_linear_bytes, exec_linear_with_workspace as exec_linear, pack_combined_linears,
     pack_linear, BlobSink, LinearWorkspace,
     BlockSpan, BlockStreamer, CarriedBuf, LinearEncoding, LinearScratch, LinearSpec, ResidentPtrs,
+    SequenceRank, Usp2dAttentionContext, Usp2dScratchLayout,
 };
 use dinkster_safetensors::SafetensorsFile;
 use dinkster_samplers::SamplerKind;
@@ -99,6 +100,21 @@ fn detect_wan_prefix(st: &SafetensorsFile) -> Result<&'static str> {
         }
     }
     bail!("Checkpoint does not match Wan 2.1 / 2.2 architecture (missing head.modulation / patch_embedding)")
+}
+
+/// Modules that read tokens across the sequence outside self-attention: the audio
+/// injectors of speech-to-video and the face adapter of Animate.
+const READS_ACROSS_TOKENS: &[&str] = &["audio_injector.", "face_adapter."];
+
+/// Attention heads a sequence split of the checkpoint divides among ranks, or `None`
+/// when it has modules a split cannot run. Read from the header alone.
+fn sequence_heads_of(st: &SafetensorsFile, pfx: &str) -> Result<Option<usize>> {
+    let reads_across = st
+        .tensor_names()
+        .filter_map(|name| name.strip_prefix(pfx))
+        .any(|name| READS_ACROSS_TOKENS.iter().any(|module| name.starts_with(module)));
+    let dim = st.meta(&format!("{pfx}patch_embedding.weight"))?.shape[0];
+    Ok((!reads_across).then_some(dim / 128))
 }
 
 /// Whether the checkpoint is a Wan model that samples a video from its text alone, as
@@ -499,6 +515,13 @@ struct WanBlockHookIds {
     ffn_2: usize,
 }
 
+/// One rank's part of a forward whose tokens are divided among ranks.
+struct WanSplit<'a, 'r> {
+    rank: SequenceRank<'r>,
+    /// Receives the head's BF16 rows for the rank's tokens that are not padding.
+    rows: &'a mut Vec<u8>,
+}
+
 pub struct WanEngine {
     backend: Arc<CudaBackend>,
     source: crate::DiskSourceStamp,
@@ -512,6 +535,7 @@ pub struct WanEngine {
     text_dim: usize,
     num_heads: usize,
     head_dim: usize,
+    sequence_heads: Option<usize>,
     num_layers: usize,
     vace_layers: usize,
     vace_in_dim: usize,
@@ -543,10 +567,10 @@ pub struct WanEngine {
     window_step_idx: usize,
     window_last_t: Option<f32>,
 
-    // 3D RoPE table `[1, f_p * h_p * w_p, head_dim/2, 2, 2]` on the device for
-    // `(f_p, h_p, w_p, y_off_bits, x_off_bits)`.
+    // 3D RoPE table `[1, tokens, head_dim/2, 2, 2]` on the device for
+    // `(f_p, h_p, w_p, y_off_bits, x_off_bits, first token, tokens)`.
     pe: PassWorkspace,
-    pe_key: Option<(usize, usize, usize, u32, u32)>,
+    pe_key: Option<(usize, usize, usize, u32, u32, usize, usize)>,
 
     // Hoisted static `ctx_emb` (`text_embedding(context)`) + optional per-layer `(K_ctx, V_ctx)` when all resident!
     ctx_cache: PassWorkspace,
@@ -588,12 +612,25 @@ impl WanEngine {
     /// Host bytes of the checkpoint's packed weights with none on a device, the part of
     /// them in the attention blocks, and the largest of those blocks.
     pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        Ok(Self::host_plan(path)?.0)
+    }
+
+    /// What is read of the checkpoint at `path` to plan a sample before it is loaded,
+    /// from one opening of it: `host_weight_capacity`, `sequence_heads`, and whether the
+    /// ranks of a sequence split round by the rows each holds
+    /// (`dinkster_nn::rounds_activations_by_call`).
+    pub fn host_plan(path: &Path) -> Result<((usize, usize, usize), Option<usize>, bool)> {
         let st = SafetensorsFile::open(path)?;
         let pfx = detect_wan_prefix(&st)?;
-        let (num_layers, vace_layers) = block_depths(&st, pfx)?;
-        let caps = block_capacities(&st, pfx, num_layers, vace_layers)?;
+        let by_share = dinkster_nn::rounds_activations_by_call(&st)?;
+        Ok((Self::capacity_of(&st, pfx)?, sequence_heads_of(&st, pfx)?, by_share))
+    }
+
+    fn capacity_of(st: &SafetensorsFile, pfx: &str) -> Result<(usize, usize, usize)> {
+        let (num_layers, vace_layers) = block_depths(st, pfx)?;
+        let caps = block_capacities(st, pfx, num_layers, vace_layers)?;
         let (total, streamed, largest) = crate::host_layout::decoder_capacity(&caps);
-        let stem = crate::stem_capacity(&st, pfx, STEM_HEAD_MODULES)?;
+        let stem = crate::stem_capacity(st, pfx, STEM_HEAD_MODULES)?;
         Ok((crate::host_layout::mapped_blocks(&[stem]) + total, streamed, largest))
     }
 
@@ -738,6 +775,7 @@ impl WanEngine {
         let dim = patch_embedding.out_features;
         let head_dim = 128usize;
         let num_heads = dim / head_dim;
+        let sequence_heads = sequence_heads_of(st, pfx)?;
         let text_dim = text_emb_0.in_features;
         let is_i2v = img_emb.is_some();
         let patch_vol = patch_size.0 * patch_size.1 * patch_size.2;
@@ -973,6 +1011,7 @@ impl WanEngine {
             text_dim,
             num_heads,
             head_dim,
+            sequence_heads,
             num_layers,
             vace_layers,
             vace_in_dim,
@@ -1066,6 +1105,22 @@ impl WanEngine {
 
     pub fn dim(&self) -> usize {
         self.dim
+    }
+
+    pub fn num_heads(&self) -> usize {
+        self.num_heads
+    }
+
+    /// Attention heads a sequence split divides among ranks, or `None` when the
+    /// checkpoint has modules a split cannot run.
+    pub fn sequence_heads(&self) -> Option<usize> {
+        self.sequence_heads
+    }
+
+    /// Tokens of a latent of `f` by `h` by `w`.
+    pub fn sequence_tokens(&self, f: usize, h: usize, w: usize) -> usize {
+        let (pt, ph, pw) = self.patch_size;
+        f.div_ceil(pt) * h.div_ceil(ph) * w.div_ceil(pw)
     }
 
     pub fn text_dim(&self) -> usize {
@@ -1336,6 +1391,9 @@ impl WanEngine {
         false
     }
 
+    /// The table for `tokens` tokens of the latent from `first` on. Tokens past the end
+    /// of the latent are padding and are not rotated.
+    #[allow(clippy::too_many_arguments)]
     fn ensure_pe_table(
         &mut self,
         f_p: usize,
@@ -1343,8 +1401,11 @@ impl WanEngine {
         w_p: usize,
         y_patch_off: f32,
         x_patch_off: f32,
+        first: usize,
+        tokens: usize,
     ) -> Result<*const f32> {
-        let full_key = (f_p, h_p, w_p, y_patch_off.to_bits(), x_patch_off.to_bits());
+        let full_key =
+            (f_p, h_p, w_p, y_patch_off.to_bits(), x_patch_off.to_bits(), first, tokens);
         // Taken back before the key is trusted: a table that gave way while idle is gone.
         if !self.pe.mem.take_active() {
             self.pe_key = None;
@@ -1354,18 +1415,16 @@ impl WanEngine {
         }
         let d = self.head_dim;
         let axes_dim = [d - 4 * (d / 6), 2 * (d / 6), 2 * (d / 6)];
-        let num_tok = f_p * h_p * w_p;
-        let mut ids = Vec::with_capacity(num_tok * 3);
-        for ft in 0..f_p {
-            for hp in 0..h_p {
-                for wp in 0..w_p {
-                    ids.push(ft as f32);
-                    ids.push(y_patch_off + (hp as f32));
-                    ids.push(x_patch_off + (wp as f32));
-                }
+        let mut ids = Vec::with_capacity(tokens * 3);
+        for token in first..first + tokens {
+            let (ft, hp, wp) = (token / (h_p * w_p), token / w_p % h_p, token % w_p);
+            if ft < f_p {
+                ids.extend([ft as f32, y_patch_off + hp as f32, x_patch_off + wp as f32]);
+            } else {
+                ids.extend([0.0; 3]);
             }
         }
-        let pe_f32 = build_comfy_embed_nd_2x2_f32(&ids, num_tok, &axes_dim, 10000.0);
+        let pe_f32 = build_comfy_embed_nd_2x2_f32(&ids, tokens, &axes_dim, 10000.0);
         let needed_bytes = (pe_f32.len() * 4).max(256);
         // Block graphs replay with the table's address, which stays put across the windows
         // of a pass and changes only when the table outgrows its memory or gave way while
@@ -1914,13 +1973,10 @@ impl WanEngine {
                 let full_fp = f_orig.div_ceil(pt);
                 // Size the RoPE table for `max_tf` up front so variable-length causal windows (`6` -> `7`)
                 // never move it mid-step.
-                let _ = self.ensure_pe_table(
-                    max_tf.div_ceil(pt),
-                    max_th.div_ceil(ph),
-                    max_tw.div_ceil(pw),
-                    0.0,
-                    0.0,
-                )?;
+                let (max_f, max_h, max_w) =
+                    (max_tf.div_ceil(pt), max_th.div_ceil(ph), max_tw.div_ceil(pw));
+                let _ =
+                    self.ensure_pe_table(max_f, max_h, max_w, 0.0, 0.0, 0, max_f * max_h * max_w)?;
 
                 for jw in &windows {
                     let sub_f = jw.eval_t_indices.len();
@@ -2071,6 +2127,7 @@ impl WanEngine {
             0.0,
             0.0,
             BlockSpan::whole(),
+            None,
         )
     }
 
@@ -2115,6 +2172,7 @@ impl WanEngine {
             y_patch_off,
             x_patch_off,
             BlockSpan::whole(),
+            None,
         )
     }
 
@@ -2175,6 +2233,7 @@ impl WanEngine {
             0.0,
             0.0,
             span,
+            None,
         )
     }
 
@@ -2265,6 +2324,7 @@ impl WanEngine {
         pv_skip_cnt_ptr: *mut u64,
         pv_tot_cnt_ptr: *mut u64,
         lscratch: &LinearWorkspace<'_>,
+        usp: Option<&Usp2dAttentionContext<'_>>,
     ) -> Result<()> {
         let b_stream = be.compute_stream();
         let blk_u8 = blk_gpu_ptr as *const u8;
@@ -2393,7 +2453,31 @@ impl WanEngine {
                 b_stream,
             );
         }
-        if !ran_pv {
+        if usp.is_some() {
+            // `s_vid` is this rank's share of the tokens: the others hold the rest of
+            // the keys and values.
+            dinkster_nn::exec_usp2d_attention_bf16_strided_out(
+                q_buf_ptr,
+                s_vid * d,
+                d,
+                k_buf_ptr,
+                s_vid * d,
+                d,
+                qkv_ff_ptr.add(2 * d * 2) as *const c_void,
+                qkv_b_stride,
+                qkv_s_stride,
+                attn_out_ptr,
+                s_vid * d,
+                d,
+                b,
+                s_vid,
+                num_heads,
+                num_heads,
+                head_dim,
+                false,
+                usp,
+            )?;
+        } else if !ran_pv {
             dinkster_nn::runtime_ext::flash_attn_bf16_strided_out_pag_aware(
                 q_buf_ptr,
                 s_vid * d,
@@ -2952,6 +3036,7 @@ impl WanEngine {
         y_patch_off: f32,
         x_patch_off: f32,
         span: BlockSpan<'_>,
+        split: Option<WanSplit<'_, '_>>,
     ) -> Result<()> {
         let window = self.streamer.block_window();
         span.blocks(window.clone(), self.num_layers)?;
@@ -2968,11 +3053,21 @@ impl WanEngine {
         let f_p = f_orig.div_ceil(pt);
         let h_p = h_orig.div_ceil(ph);
         let w_p = w_orig.div_ceil(pw);
-        let s_vid = f_p * h_p * w_p;
+        let s_all = f_p * h_p * w_p;
+        // The tokens this call runs and how many of them are the latent's: all of them,
+        // or one rank's share, which the last rank's padding fills up.
+        let (tok_first, s_vid, tok_valid) = match &split {
+            Some(split) => {
+                self.ensure_splittable(&split.rank, b, s_all, vace_opt.is_some())?;
+                (split.rank.first(), split.rank.local(), split.rank.valid())
+            }
+            None => (0, s_all, s_all),
+        };
         let d = self.dim;
         let rot_pairs = self.head_dim / 2;
 
-        let pe_ptr = self.ensure_pe_table(f_p, h_p, w_p, y_patch_off, x_patch_off)?;
+        let pe_ptr =
+            self.ensure_pe_table(f_p, h_p, w_p, y_patch_off, x_patch_off, tok_first, s_vid)?;
         let align = |v: usize| (v + 255) & !255;
 
         // `timesteps_host`: `[b]` (`mod_s = 1`), `[b * f_p]` (per-frame -> expand to `s_vid`), or `[b * s_vid]` (per-token)
@@ -2982,9 +3077,9 @@ impl WanEngine {
                 tv.push(timesteps_host[bi.min(timesteps_host.len() - 1)]);
             }
             (tv, 1usize)
-        } else if timesteps_host.len() == b * f_p && f_p != s_vid {
+        } else if timesteps_host.len() == b * f_p && f_p != s_all {
             let hw_p = h_p * w_p;
-            let mut tv = Vec::with_capacity(b * s_vid);
+            let mut tv = Vec::with_capacity(b * s_all);
             for bi in 0..b {
                 for fi in 0..f_p {
                     let v = timesteps_host[bi * f_p + fi];
@@ -2993,14 +3088,21 @@ impl WanEngine {
                     }
                 }
             }
-            (tv, s_vid)
-        } else if timesteps_host.len() == b * s_vid {
-            (timesteps_host.to_vec(), s_vid)
+            (tv, s_all)
+        } else if timesteps_host.len() == b * s_all {
+            (timesteps_host.to_vec(), s_all)
         } else {
             bail!(
-                "WanEngine: unexpected timesteps_host len {} for b={b}, f_p={f_p}, s_vid={s_vid}",
+                "WanEngine: unexpected timesteps_host len {} for b={b}, f_p={f_p}, s_vid={s_all}",
                 timesteps_host.len()
             );
+        };
+        // A rank reads the timesteps of its own tokens. Its padding repeats the last.
+        let (t_expanded, mod_s) = if split.is_some() && mod_s > 1 {
+            let own = (tok_first..tok_first + s_vid).map(|token| t_expanded[token.min(s_all - 1)]);
+            (own.collect(), s_vid)
+        } else {
+            (t_expanded, mod_s)
         };
 
         let n_vace = vace_opt.as_ref().map(|(_, _, s)| s.len()).unwrap_or(0);
@@ -3027,8 +3129,9 @@ impl WanEngine {
         } else {
             0
         };
+        // Patches of the whole latent, whichever of them this call embeds.
         let off_patch_in = cur;
-        cur += align(b * s_vid * max_patch_in_feat * 2);
+        cur += align(b * s_all * max_patch_in_feat * 2);
         let off_t_sin = cur;
         cur += align(b * mod_s * WAN_FREQ_DIM * 2);
         let off_e = cur; // [b, mod_s, d]
@@ -3128,6 +3231,19 @@ impl WanEngine {
             0
         };
 
+        let usp_layout = split.as_ref().map(|split| {
+            let layout = Usp2dScratchLayout::plan(
+                cur,
+                split.rank.config,
+                b,
+                s_all,
+                self.num_heads,
+                self.head_dim,
+            );
+            cur = align(cur) + layout.total_bytes;
+            layout
+        });
+
         let s_base = self.ensure_scratch(cur)?;
         let hook_mid_ptr = s_base.add(off_hook_mid) as *mut c_void;
         let lscratch = LinearScratch {
@@ -3183,12 +3299,22 @@ impl WanEngine {
                 in_code,
                 stream,
             );
+            if tok_valid < s_vid {
+                // Padding is zeros, so what a rank computes for it is the same in every pass.
+                dinkster_hal::memset_async(
+                    s_base.add(off_x + tok_valid * d * 2) as *mut c_void,
+                    0,
+                    (s_vid - tok_valid) * d * 2,
+                    stream,
+                )?;
+            }
             exec_linear(
                 &self.backend,
                 &self.patch_embedding,
                 stem_base,
-                s_base.add(off_patch_in) as *const c_void,
-                b * s_vid,
+                s_base.add(off_patch_in + tok_first * self.patch_embedding.in_features * 2)
+                    as *const c_void,
+                b * tok_valid,
                 DType::BF16,
                 InputAct::None,
                 std::ptr::null(),
@@ -3575,11 +3701,23 @@ impl WanEngine {
             || !self.vace_schedule_tables.is_empty()
             || has_s2v_audio_active
             || has_anim_face_active;
-        let graph_sig = if n_vace == 0 && !has_mod_ctrl && self.warmed_sigs.contains(&sig) {
-            Some(sig)
-        } else {
-            None
+        // Ranks wait for each other inside their blocks, which a replayed graph cannot.
+        let replayable = n_vace == 0 && !has_mod_ctrl && split.is_none();
+        let graph_sig = (replayable && self.warmed_sigs.contains(&sig)).then_some(sig);
+
+        // Made before the ranks meet: it creates the events Ring attention waits on.
+        let usp = match (&split, &usp_layout) {
+            (Some(split), Some(layout)) => {
+                Some(split.rank.attention(&self.backend, s_base, layout)?)
+            }
+            _ => None,
         };
+        let usp_ref = usp.as_ref();
+        // A rank that fails drains its device before others may take its blocks: until
+        // its peers learn of it, queued work can wait on them and reads these addresses.
+        let _blocks = split.as_ref().and_then(|_| self.streamer.hold_addresses());
+        let split = split;
+        let rank_ref = split.as_ref().map(|split| &split.rank);
 
         let blocks_ref = &self.blocks;
         let block_hooks_ref = &self.block_hook_ids;
@@ -3630,7 +3768,13 @@ impl WanEngine {
         let e0_s_stride = if mod_s > 1 { (6 * d) as i64 } else { 0 };
         let e0_b_stride = (mod_s * 6 * d) as i64;
 
+        let mut met = false;
         self.streamer.run_all(graph_sig, |li, blk_gpu_ptr, be| {
+            if let (false, Some(rank)) = (met, rank_ref) {
+                // Every rank has its memory and its weights before one waits in a kernel.
+                rank.meet()?;
+                met = true;
+            }
             let blk = &blocks_ref[li];
             let bh = &block_hooks_ref[li];
             let hoisted_lb = if hoisted_all_kv {
@@ -3674,6 +3818,7 @@ impl WanEngine {
                 pv_skip_cnt_ptr,
                 pv_tot_cnt_ptr,
                 &lscratch,
+                usp_ref,
             )?;
 
             if n_vace > 0 {
@@ -3749,6 +3894,7 @@ impl WanEngine {
                             pv_skip_cnt_ptr,
                             pv_tot_cnt_ptr,
                             &lscratch,
+                            None,
                         )?;
                         exec_linear(
                             be,
@@ -3872,7 +4018,7 @@ impl WanEngine {
             Ok(())
         })?;
 
-        if n_vace == 0 && !has_mod_ctrl {
+        if replayable {
             self.warmed_sigs.insert(sig);
         }
 
@@ -3937,14 +4083,41 @@ impl WanEngine {
             )?;
         }
 
+        if let Some(WanSplit { rank, rows }) = split {
+            rows.resize(tok_valid * self.head_linear.out_features * 2, 0);
+            self.scratch.mem.copy_to_host_async(off_attn_out, rows.as_mut_slice(), stream)?;
+            self.backend.sync_compute()?;
+            // A request can arrive while the last queued blocks run on the device.
+            self.backend.check_cancelled()?;
+            rank.finish();
+            return Ok(());
+        }
+        self.unpatchify_head_rows(attn_out_ptr, out_dev, out_dtype, b, f_orig, h_orig, w_orig);
+        Ok(())
+    }
+
+    /// Writes the latent `[b, out_dim, f, h, w]` whose head rows are at `rows_bf16_dev`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn unpatchify_head_rows(
+        &self,
+        rows_bf16_dev: *const c_void,
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        b: usize,
+        f_orig: usize,
+        h_orig: usize,
+        w_orig: usize,
+    ) {
+        let (pt, ph, pw) = self.patch_size;
+        let tokens = f_orig.div_ceil(pt) * h_orig.div_ceil(ph) * w_orig.div_ceil(pw);
         let out_code = match out_dtype {
             DType::BF16 => 1,
             DType::F16 => 2,
             _ => 0,
         };
         dk_unpatchify_3d_from_bf16(
-            attn_out_ptr,
-            (s_vid * self.head_linear.out_features) as i64,
+            rows_bf16_dev,
+            (tokens * self.head_linear.out_features) as i64,
             out_dev,
             b as i32,
             self.out_dim as i32,
@@ -3956,8 +4129,128 @@ impl WanEngine {
             pw as i32,
             1, // Wan `einsum('bfhwpqrc->bcfphqwr')` `(pt, ph, pw, c)` order!
             out_code,
-            stream,
+            self.backend.compute_stream(),
         );
+    }
+
+    /// Why this engine cannot run its part of a forward whose tokens are divided among
+    /// ranks, if it cannot. Everything here either reads tokens another rank holds or
+    /// stands in for the attention the ranks exchange.
+    fn ensure_splittable(
+        &self,
+        rank: &SequenceRank<'_>,
+        b: usize,
+        tokens: usize,
+        vace: bool,
+    ) -> Result<()> {
+        if !Arc::ptr_eq(&self.backend, rank.clique.backend(rank.rank)) {
+            bail!("Wan rank {} does not run on its rank's device", rank.rank);
+        }
+        if b != 1 {
+            bail!("Wan sequence splitting runs one latent at a time, not a batch of {b}");
+        }
+        if tokens != rank.tokens {
+            bail!("The ranks divide {} tokens and the latent has {tokens}", rank.tokens);
+        }
+        rank.ensure_every_rank_holds_tokens()?;
+        if !self.num_heads.is_multiple_of(rank.config.ulysses_degree) {
+            bail!(
+                "{} attention heads do not divide among {} ranks",
+                self.num_heads,
+                rank.config.ulysses_degree
+            );
+        }
+        let refused = [
+            (self.hook_rt.is_some(), "adapter hooks"),
+            (!self.window_layers.is_empty(), "context windows"),
+            (self.pv_skip_eps.is_some(), "PV-skip attention"),
+            (vace || !self.vace_schedule_tables.is_empty(), "VACE"),
+            (self.modulated_block_ops.iter().any(|ops| !ops.is_empty()), "control residuals"),
+            (self.active_camera_nhwc_bf16.is_some(), "camera control"),
+            (self.streamer.block_window().is_some(), "a model limited to a block window"),
+            (self.sequence_heads.is_none(), "speech-to-video or Animate checkpoints"),
+        ];
+        if let Some((_, what)) = refused.iter().find(|(set, _)| *set) {
+            bail!("Wan sequence splitting does not support {what}");
+        }
+        Ok(())
+    }
+
+    /// One rank's part of a forward of one latent whose tokens are divided among the
+    /// ranks of `rank.clique`: it embeds its own tokens, runs every block on them with
+    /// self-attention exchanged through `rank`, and applies the head to them. The text
+    /// is this rank's own copy. Returns the head's BF16 rows for the rank's tokens that
+    /// are not padding, for `unpatchify_sequence_rows`.
+    ///
+    /// # Safety
+    /// The pointers are on this engine's device and hold what the lengths say.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn forward_sequence_rank(
+        &mut self,
+        rank: SequenceRank<'_>,
+        x_dev: *const c_void,
+        x_dtype: DType,
+        timesteps_host: &[f32],
+        context_bf16_dev: *const c_void,
+        s_txt: usize,
+        ctx_fp: u64,
+        clip_fea_bf16_dev: *const c_void,
+        s_clip: usize,
+        f_orig: usize,
+        h_orig: usize,
+        w_orig: usize,
+    ) -> Result<Vec<u8>> {
+        if self.parked {
+            self.resume_on_gpu(0)?;
+        }
+        let mut rows = Vec::new();
+        self.forward_single_window_device_ext(
+            x_dev,
+            x_dtype,
+            timesteps_host,
+            context_bf16_dev,
+            1,
+            s_txt,
+            ctx_fp,
+            clip_fea_bf16_dev,
+            s_clip,
+            None,
+            std::ptr::null_mut(),
+            DType::F32,
+            1,
+            f_orig,
+            h_orig,
+            w_orig,
+            0.0,
+            0.0,
+            BlockSpan::whole(),
+            Some(WanSplit { rank, rows: &mut rows }),
+        )?;
+        Ok(rows)
+    }
+
+    /// Writes the latent `[1, out_dim, f, h, w]` to `out_dev` from the rows the ranks of
+    /// a sequence-split forward returned, joined in rank order.
+    ///
+    /// # Safety
+    /// `out_dev` is on this engine's device and holds the latent in `out_dtype`.
+    pub unsafe fn unpatchify_sequence_rows(
+        &mut self,
+        rows_bf16: &[u8],
+        out_dev: *mut c_void,
+        out_dtype: DType,
+        f_orig: usize,
+        h_orig: usize,
+        w_orig: usize,
+    ) -> Result<()> {
+        let (pt, ph, pw) = self.patch_size;
+        let tokens = f_orig.div_ceil(pt) * h_orig.div_ceil(ph) * w_orig.div_ceil(pw);
+        if rows_bf16.len() != tokens * self.head_linear.out_features * 2 {
+            bail!("The ranks returned {} bytes of rows for {tokens} tokens", rows_bf16.len());
+        }
+        let rows_dev = self.ensure_scratch(rows_bf16.len())?;
+        self.scratch.mem.copy_from_host_async(0, rows_bf16, self.backend.compute_stream())?;
+        self.unpatchify_head_rows(rows_dev as *const c_void, out_dev, out_dtype, 1, f_orig, h_orig, w_orig);
         Ok(())
     }
 

@@ -150,6 +150,81 @@ impl ParkableStage for UnifiedFluxModel {
 
 impl UnifiedFluxModel {
     const NO_ADAPTERS: &str = "Flux loads no static adapters through the unified engine";
+
+    /// One prediction for the latent `x_f32` with its text and image tokens divided among
+    /// `ranks`: the same checkpoint on each device of `clique`, in rank order. Every rank
+    /// holds part of the text and part of the image, as many tokens as the others, and
+    /// the ranks exchange attention alone. The first rank puts the result together.
+    pub fn forward_sequence_f32(
+        ranks: &mut [&mut UnifiedFluxModel],
+        clique: &dinkster_hal::multigpu::MultiGpuCommClique,
+        config: dinkster_nn::Usp2dConfig,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+    ) -> Result<Vec<f32>> {
+        let count = ranks.len();
+        if count != config.world_size() || clique.world_size() != count {
+            bail!(
+                "A sequence split among {} ranks was given {count} models and {} devices",
+                config.world_size(),
+                clique.world_size()
+            );
+        }
+        if shape.b != 1 || shape.f != 1 || cond.b_ctx > 1 {
+            bail!("Flux sequence splitting runs one image with one prompt at a time");
+        }
+        if ranks.iter().any(|rank| !rank.control_slots.is_empty()) {
+            bail!("Flux sequence splitting does not support controls");
+        }
+        let (height, width) = (shape.h, shape.w);
+        let tokens = cond.s_txt + ranks[0].image_tokens(height, width);
+        let blocks = ranks[0].engine.total_blocks();
+        let lanes = ranks.iter_mut().map(|rank| &mut **rank);
+        let run_rank = |rank: dinkster_nn::SequenceRank<'_>, model: &mut UnifiedFluxModel| {
+            let held = rank.stream_share(cond.s_txt)?;
+            let x_dev = model.host_io.input(&model.backend, x_f32)?;
+            let (text_dev, pooled_dev) =
+                model.cond_cache.ensure_text_tokens(&model.backend, cond, held.first.clone())?;
+            let guidance = cond.guidance.map(|guidance| [guidance]);
+            model.engine.clear_control_residual_slots();
+            model.engine.clear_uso_post_txt_prefix();
+            model.engine.clear_kontext_refs();
+            unsafe {
+                model.engine.forward_sequence_rank(
+                    rank,
+                    held,
+                    cond.s_txt,
+                    x_dev,
+                    DType::F32,
+                    timesteps,
+                    text_dev,
+                    pooled_dev,
+                    guidance.as_ref().map(|guidance| guidance.as_slice()),
+                    height,
+                    width,
+                )
+            }
+        };
+        let results =
+            dinkster_nn::run_sequence_ranks(clique, config, tokens, blocks, lanes, run_rank)?;
+        let rows = dinkster_nn::settle_rank_pass(clique, results, || ())?.concat();
+        let first = &mut *ranks[0];
+        first.backend.bind_thread();
+        let out_elems = first.engine.out_channels() * height * width;
+        let out_dev = first.host_io.output(&first.backend, out_elems)?;
+        unsafe {
+            first.engine.unpatchify_sequence_rows(&rows, out_dev, DType::F32, height, width)?;
+        }
+        first.host_io.finish(&first.backend, out_elems)
+    }
+
+    /// Image tokens of a latent of `height` by `width`.
+    fn image_tokens(&self, height: usize, width: usize) -> usize {
+        let patch = self.engine.patch_size();
+        ((height + patch / 2) / patch) * ((width + patch / 2) / patch)
+    }
 }
 
 impl ManagedResources for UnifiedFluxModel {
@@ -236,6 +311,36 @@ impl BlockStage for UnifiedFluxModel {
 impl DiffusionModel for UnifiedFluxModel {
     fn family_kind(&self) -> DiffusionFamilyKind {
         self.kind
+    }
+
+    fn sequence_heads(&self) -> Option<usize> {
+        Some(self.engine.num_heads())
+    }
+
+    fn sequence_velocity<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        config: dinkster_nn::Usp2dConfig,
+        shape: DiffusionTensorShape,
+        _aud_t: usize,
+        conditions: &[&DiffusionConditioning],
+    ) -> Result<Box<SequenceVelocity<'a>>> {
+        let group = SequenceRanks::new(self, peers, config, |ranks, config| {
+            let heads = ranks[0].engine.num_heads();
+            if ranks.iter().any(|rank| rank.engine.num_heads() != heads) {
+                bail!("Flux sequence splitting requires matching models");
+            }
+            let image = ranks[0].image_tokens(shape.h, shape.w);
+            let text = conditions.iter().map(|cond| cond.s_txt).max().unwrap_or(0);
+            Ok(config.required_large_cap_bytes(shape.b, text + image, heads, heads, 128))
+        })?;
+        let SequenceRanks { mut models, clique, config, .. } = group;
+        Ok(Box::new(move |image, _audio, sigma, cond| {
+            // The timestep `eval_velocity_host_f32` gives a Flux model.
+            let out =
+                Self::forward_sequence_f32(&mut models, &clique, config, image, shape, &[sigma], cond)?;
+            Ok((out, Vec::new()))
+        }))
     }
     fn block_stage(&mut self) -> Option<&mut dyn BlockStage> {
         // Flux.2 and Chroma have no forward over a span of blocks.
@@ -1418,6 +1523,76 @@ impl ParkableStage for UnifiedQwenImageModel {
 
 impl UnifiedQwenImageModel {
     const NO_ADAPTERS: &str = "Qwen-Image loads no static adapters through the unified engine";
+
+    /// One prediction for the latent `x_f32` with its text and image tokens divided among
+    /// `ranks`: the same checkpoint on each device of `clique`, in rank order. Every rank
+    /// holds part of the text and part of the image, as many tokens as the others, and
+    /// the ranks exchange attention alone. The first rank puts the result together.
+    pub fn forward_sequence_f32(
+        ranks: &mut [&mut UnifiedQwenImageModel],
+        clique: &dinkster_hal::multigpu::MultiGpuCommClique,
+        config: dinkster_nn::Usp2dConfig,
+        x_f32: &[f32],
+        shape: DiffusionTensorShape,
+        timesteps: &[f32],
+        cond: &DiffusionConditioning,
+    ) -> Result<Vec<f32>> {
+        let count = ranks.len();
+        if count != config.world_size() || clique.world_size() != count {
+            bail!(
+                "A sequence split among {} ranks was given {count} models and {} devices",
+                config.world_size(),
+                clique.world_size()
+            );
+        }
+        if shape.b != 1 || shape.f != 1 || cond.b_ctx > 1 {
+            bail!("Qwen-Image sequence splitting runs one image with one prompt at a time");
+        }
+        if ranks.iter().any(|rank| !rank.control_slots.is_empty()) {
+            bail!("Qwen-Image sequence splitting does not support controls");
+        }
+        let (height, width) = (shape.h, shape.w);
+        let tokens = cond.s_txt + ranks[0].image_tokens(height, width);
+        let blocks = ranks[0].engine.num_layers();
+        let lanes = ranks.iter_mut().map(|rank| &mut **rank);
+        let run_rank = |rank: dinkster_nn::SequenceRank<'_>, model: &mut UnifiedQwenImageModel| {
+            let held = rank.stream_share(cond.s_txt)?;
+            let x_dev = model.host_io.input(&model.backend, x_f32)?;
+            let (text_dev, _) =
+                model.cond_cache.ensure_text_tokens(&model.backend, cond, held.first.clone())?;
+            model.engine.clear_control_residual_slots();
+            unsafe {
+                model.engine.forward_sequence_rank(
+                    rank,
+                    held,
+                    cond.s_txt,
+                    x_dev,
+                    DType::F32,
+                    timesteps,
+                    text_dev,
+                    height,
+                    width,
+                )
+            }
+        };
+        let results =
+            dinkster_nn::run_sequence_ranks(clique, config, tokens, blocks, lanes, run_rank)?;
+        let rows = dinkster_nn::settle_rank_pass(clique, results, || ())?.concat();
+        let first = &mut *ranks[0];
+        first.backend.bind_thread();
+        let out_elems = first.engine.out_channels() * height * width;
+        let out_dev = first.host_io.output(&first.backend, out_elems)?;
+        unsafe {
+            first.engine.unpatchify_sequence_rows(&rows, out_dev, DType::F32, height, width)?;
+        }
+        first.host_io.finish(&first.backend, out_elems)
+    }
+
+    /// Image tokens of a latent of `height` by `width`.
+    fn image_tokens(&self, height: usize, width: usize) -> usize {
+        let patch = self.engine.patch_size();
+        ((height + patch / 2) / patch) * ((width + patch / 2) / patch)
+    }
 }
 
 impl ManagedResources for UnifiedQwenImageModel {
@@ -1501,6 +1676,36 @@ impl BlockStage for UnifiedQwenImageModel {
 impl DiffusionModel for UnifiedQwenImageModel {
     fn family_kind(&self) -> DiffusionFamilyKind {
         DiffusionFamilyKind::QwenImage
+    }
+
+    fn sequence_heads(&self) -> Option<usize> {
+        Some(self.engine.num_heads())
+    }
+
+    fn sequence_velocity<'a>(
+        &'a mut self,
+        peers: &'a mut [&mut dyn DiffusionModel],
+        config: dinkster_nn::Usp2dConfig,
+        shape: DiffusionTensorShape,
+        _aud_t: usize,
+        conditions: &[&DiffusionConditioning],
+    ) -> Result<Box<SequenceVelocity<'a>>> {
+        let group = SequenceRanks::new(self, peers, config, |ranks, config| {
+            let (heads, head_dim) = (ranks[0].engine.num_heads(), ranks[0].engine.head_dim());
+            if ranks.iter().any(|rank| rank.engine.num_heads() != heads) {
+                bail!("Qwen-Image sequence splitting requires matching models");
+            }
+            let image = ranks[0].image_tokens(shape.h, shape.w);
+            let text = conditions.iter().map(|cond| cond.s_txt).max().unwrap_or(0);
+            Ok(config.required_large_cap_bytes(shape.b, text + image, heads, heads, head_dim))
+        })?;
+        let SequenceRanks { mut models, clique, config, .. } = group;
+        Ok(Box::new(move |image, _audio, sigma, cond| {
+            // The timestep `eval_velocity_host_f32` gives a Qwen-Image model.
+            let out =
+                Self::forward_sequence_f32(&mut models, &clique, config, image, shape, &[sigma], cond)?;
+            Ok((out, Vec::new()))
+        }))
     }
     fn block_stage(&mut self) -> Option<&mut dyn BlockStage> {
         Some(self)

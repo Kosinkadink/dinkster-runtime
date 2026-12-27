@@ -15,7 +15,7 @@
 use crate::shared_host::AccountedHostBuffer;
 use crate::streamer::GraphBucket;
 use anyhow::Result;
-use dinkster_hal::multigpu::{MultiGpuCommClique, PeerRankFailedError};
+use dinkster_hal::multigpu::MultiGpuCommClique;
 use dinkster_hal::{ComputeBackend, CudaBackend, ManagedWorkspace, PinnedHostBuffer};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -133,18 +133,12 @@ impl ExecutionContext {
         clique: &MultiGpuCommClique,
         results: Vec<Result<T>>,
     ) -> Result<T> {
-        if results.iter().any(Result::is_err) {
-            clique.reset_sequences_sync()?;
+        let settled = crate::settle_rank_pass(clique, results, || {
             for (_, ctx) in ranks {
                 ctx.leave_workspace_idle();
             }
-            let cause = results
-                .into_iter()
-                .filter_map(Result::err)
-                .find(|err| !err.is::<PeerRankFailedError>());
-            return Err(cause.unwrap_or_else(|| PeerRankFailedError.into()));
-        }
-        results.into_iter().next().expect("a clique has at least one rank")
+        })?;
+        Ok(settled.into_iter().next().expect("a clique has at least one rank"))
     }
 
     /// Records which `WeightArena` is about to write scratch data into `self.ws`; when a
