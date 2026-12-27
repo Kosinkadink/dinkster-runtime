@@ -1,11 +1,12 @@
 """Sample with INT8 attention inside a sequence split over two GPUs.
 
 For MiniMax-H3, Flux.1, Wan and Qwen-Image, one sampler is loaded under a grant and
-samples the same work nine ways: on one device, with Ring (each device takes half the
-keys) and with a head split (`sequence`, each device takes half the attention heads),
-each with exact attention and with INT8 attention (`ck_int8`) required by an attention
-schedule; Ring also with INT8 preferred, and Ring and one device with the method named
-without a schedule, as a node names it.
+samples the same work on one device, with Ring (each device takes half the keys), with
+Ring sending FP8 keys and values (`ring_fp8`) and with a head split (`sequence`, each
+device takes half the attention heads), each with exact attention and with INT8
+attention (`ck_int8`) required by an attention schedule; Ring also with INT8 preferred,
+and Ring and one device with the method named without a schedule, as a node names it.
+Split CFG on both devices runs once, as what the two devices do without a sequence split.
 
 Every call records what the sampler reported it ran and what the attention schedule
 reported for self-attention: the rows of its report counted by requested method, what
@@ -34,6 +35,9 @@ attention in a split is named in the last dispatch reason of its call.
 `--conditioning` holds the raw float32 files `managed_weights_two_gpus.py` reads.
 `--save <dir>` writes every output as `<model>-<call>.npy` for decoding. Run each model
 in a process of its own: a device that has served a grant refuses loads that carry none.
+`--limit-gib` grants each device that much instead of all of it, which shows on a large
+card what a smaller one maps. `--calls` runs the calls at those places, in that order,
+so a call that does not return can be left out of the next run.
 """
 
 from __future__ import annotations
@@ -121,6 +125,8 @@ def main() -> None:
     parser.add_argument("--save", type=Path)
     parser.add_argument("--only", choices=MODELS)
     parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--limit-gib", type=float, help="the limit of each device's grant")
+    parser.add_argument("--calls", help="places of the calls to run, in that order, such as 0,2")
     parser.add_argument("--minimax-model",
                         default="diffusion_models/research-data3/minimax_h3_ref2va_int8_convrot.safetensors")
     parser.add_argument("--flux-model", default="diffusion_models/flux1-dev.safetensors")
@@ -215,6 +221,7 @@ def main() -> None:
 
     models = {"minimax_h3": minimax_h3, "flux1": flux1, "wan": wan, "qwen_image": qwen_image}
     capacity = runtime.cuda_device_capacity(0)
+    limit = capacity if args.limit_gib is None else min(capacity, int(args.limit_gib * GIB))
     results: list[dict[str, Any]] = []
     failures: list[str] = []
     for name, model in models.items():
@@ -236,6 +243,9 @@ def main() -> None:
              {"attention_schedule": PREFERRED}, False),
             ("head split, exact", both, "require:sequence", "sequence", {}, False),
             ("head split, INT8", both, "require:sequence", "sequence", by_schedule, True),
+            ("ring FP8, exact", both, "require:ring_fp8", "ring_fp8", {}, False),
+            ("ring FP8, INT8", both, "require:ring_fp8", "ring_fp8", by_schedule, True),
+            ("split CFG, exact", both, "auto", "guidance", {}, False),
         ]
         if name == "minimax_h3":
             # The method a node names, without a schedule and so without a report.
@@ -244,6 +254,8 @@ def main() -> None:
                 ("one device, INT8 by name", (first,), "auto", "single", by_name, False),
                 ("ring, INT8 by name", both, "require:ring", "ring", by_name, False),
             ]
+        if args.calls:
+            calls = [calls[int(place)] for place in args.calls.split(",")]
         engine: Any = None
         outputs: dict[str, np.ndarray] = {}
         try:
@@ -255,13 +267,14 @@ def main() -> None:
                 record: dict[str, Any] = {
                     "model": name, "call": label, "strategy": strategy, "asked": asked,
                     "devices": [backend.device_ordinal for backend in assigned],
+                    "limit_gib": round(limit / GIB, 2),
                 }
                 with runtime.managed_grant(
                     weights, models=loaded, factors=loaded, ranks=len(assigned),
                     schedule=schedule, conditioning=conditioning, latent=latent,
                 ) as grant:
                     for backend in assigned:
-                        grant.assign(backend, capacity)
+                        grant.assign(backend, limit)
                     if engine is None:
                         engine = sampler(path, backends=assigned[:1], grant=grant)
                     engine.ensure_backends(assigned, grant)
@@ -278,6 +291,9 @@ def main() -> None:
                         out = None
                         record["error"] = str(error)
                     record |= timed.record()
+                    record["mapped_gib_by_rank"] = [
+                        round(b / GIB, 2) for b in engine.mapped_bytes_by_rank()
+                    ]
                 ran = record["ran"][-1]["split"] if record["ran"] else None
                 said = [record.get("error", "")] + [p["reason"] for p in record["ran"]]
                 # A required Ring names the missing link too, and runs through host memory.
@@ -299,8 +315,8 @@ def main() -> None:
                 if args.save:
                     np.save(args.save / f"{name}-{label.replace(', ', '-').replace(' ', '_')}.npy", out)
                 exchange = label.split(",")[0]
-                for other in ("one device, exact", "one device, INT8", f"{exchange}, exact",
-                              f"{exchange}, INT8"):
+                for other in ("one device, exact", "one device, INT8", "ring, exact", "ring, INT8",
+                              f"{exchange}, exact", f"{exchange}, INT8"):
                     if other != label and other in outputs:
                         record[f"against {other}"] = compare(out, outputs[other])
                 self_rows = [row for row in record["attention"] if row["site"] == "self"]
