@@ -4882,6 +4882,92 @@ mod tests {
         Ok(())
     }
 
+    /// An FP8 product gives a row the same output whatever rows are multiplied beside it, so
+    /// GPUs that each hold a share of a sequence compute what one computes for all of it. At
+    /// 64 outputs the type's default plan sums in parts for 512 rows and not for 1024.
+    #[test]
+    fn an_fp8_product_gives_a_row_the_same_output_beside_other_rows() -> Result<()> {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(1 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        let stream = be.compute_stream();
+        let (m, n, k) = (1024usize, 64usize, 3072usize);
+        let mut state = 2374u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        // FP8 E4M3 weights from 1/8 to 15 of either sign, and inputs from -2 to 2.
+        let weights: Vec<u8> =
+            (0..n * k).map(|_| (next() & 0x80 | (4 + (next() >> 3) % 7) << 3 | next() & 7) as u8).collect();
+        let rows: Vec<bf16> =
+            (0..m * k).map(|_| bf16::from_f32(next() as f32 / (1u32 << 22) as f32 - 2.0)).collect();
+        let o_scales = n * k;
+        let o_x = o_scales + 256;
+        let o_out = o_x + m * k * 2;
+        let o_fp8_rows = o_out + m * n * 2;
+        let o_act = o_fp8_rows + m * k + 256;
+        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, o_act + m * k * 2)?;
+        ws.upload_slice(0, &weights, stream)?;
+        // The weight scale, then the stored input scale.
+        ws.upload_slice(o_scales, &[0.01f32, 0.02], stream)?;
+        let spec = LinearSpec {
+            out_features: n,
+            in_features: k,
+            encoding: LinearEncoding::Fp8E4M3 {
+                w_off: 0,
+                w_scale_f32_off: o_scales,
+                w_scale_is_scalar: true,
+                input_scale_f32_off: Some(o_scales + 4),
+                bias_f32_off: None,
+                bias_out_off: None,
+                full_precision_mm: false,
+                svd: None,
+            },
+        };
+        let scratch = LinearScratch {
+            q_act_i8: ws.ptr_offset(o_fp8_rows).cast(),
+            row_scales: ws.ptr_offset(o_fp8_rows + m * k).cast(),
+            c_i32: std::ptr::null_mut(),
+            act_buf: ws.ptr_offset(o_act),
+        };
+        let run = |share: std::ops::Range<usize>| -> Result<Vec<bf16>> {
+            ws.upload_slice(o_x, &rows[share.start * k..share.end * k], stream)?;
+            unsafe {
+                exec_linear(
+                    &be,
+                    &spec,
+                    ws.ptr_offset(0),
+                    ws.ptr_offset(o_x),
+                    share.len(),
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    0.0,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ws.ptr_offset(o_out),
+                    &scratch,
+                )?;
+            }
+            be.sync_compute()?;
+            ws.download_vec::<bf16>(o_out, share.len() * n)
+        };
+        let together = run(0..m)?;
+        let mut shares = run(0..m / 2)?;
+        shares.extend(run(m / 2..m)?);
+        let differing = together.iter().zip(&shares).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(differing, 0, "of {} outputs", m * n);
+        Ok(())
+    }
+
     /// A BF16 layer rounds once, after its whole dot product, with dense weights and with FP8
     /// weights decoded whole to BF16. Every input row holds 4096 and 1 in its first half and
     /// 1, -4096 and 1 in its second, and the weights are ones, so every product is 3; a

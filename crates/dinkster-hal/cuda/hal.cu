@@ -3009,9 +3009,12 @@ static bool query_plan(
     cublasLtMatmulPreference_t pref = nullptr;
     lt.pref_create(&pref);
     cublasStatus_t st = lt.pref_set_attr(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx->lt_workspace_bytes, sizeof(ctx->lt_workspace_bytes));
-    if (st == CUBLAS_STATUS_SUCCESS && dtype_code == 9) {
+    if (st == CUBLAS_STATUS_SUCCESS && (dtype_code == 9 || dtype_code == 4)) {
         // A column tile can otherwise round partial sums to BF16 or change
         // the order of FP32 additions when the available scratch space changes.
+        // An FP8 product can otherwise sum in parts at some row counts and not
+        // at others, so a row's output would change with the rows multiplied
+        // beside it.
         const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
         st = lt.pref_set_attr(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask));
     }
