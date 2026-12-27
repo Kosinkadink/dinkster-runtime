@@ -1,5 +1,6 @@
 """Run a managed Qwen text encoder in each of its layouts and compare what it encodes
-and how long it takes.
+and how long it takes. With `--kind qwen3_llm.generation` the model generates text
+instead, and the cases compare the tokens it picks.
 
 The encoder is loaded under a grant of its own for each case and encodes the same
 prompt several times:
@@ -22,6 +23,11 @@ hidden states compare with the `resident` ones. A first line records what
 
 `--kind qwen25_vl.text` runs the Qwen-Image text encoder, which is given a prompt
 instead of token ids.
+
+`--kind qwen3_llm.generation` loads the file as a language model that generates. Each
+round picks `--new-tokens` tokens greedily after the same prompt, and a line records the
+milliseconds of the prompt and of the new tokens apart. A `direct` case runs first, with
+no grant on a backend of its own.
 """
 
 from __future__ import annotations
@@ -44,7 +50,12 @@ STRATEGIES = ("auto", "pp", "tp", "require:pp", "require:tp", "exact:2:auto")
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument("--checkpoint", required=True, type=Path)
-    parser.add_argument("--kind", default="qwen3_vl.text", choices=("qwen3_vl.text", "qwen25_vl.text"))
+    parser.add_argument(
+        "--kind",
+        default="qwen3_vl.text",
+        choices=("qwen3_vl.text", "qwen25_vl.text", "qwen3_llm.generation"),
+    )
+    parser.add_argument("--new-tokens", default=64, type=int)
     parser.add_argument("--small-gib", required=True, type=float)
     parser.add_argument("--tokens", default=256, type=int)
     parser.add_argument("--rounds", default=4, type=int)
@@ -86,6 +97,37 @@ def main() -> None:
     ids = [1000 + (place * 37) % 20000 for place in range(args.tokens)]
     reference: list[np.ndarray] = []
 
+    def generate(case: str, model: Any, grant: Any, loaded: float, more: dict[str, Any]) -> None:
+        """`--rounds` greedy generations of `model`, under `grant` when it has one."""
+        rounds, prompts, decodes = [], [], []
+        tokens = np.zeros(0, "i")
+        for _ in range(args.rounds):
+            started = time.perf_counter()
+            picked, metrics = model.generate(ids, max_new_tokens=args.new_tokens, grant=grant)
+            rounds.append(round((time.perf_counter() - started) * 1e3, 1))
+            prompts.append(round(metrics["prefill_ms"], 1))
+            decodes.append(round(metrics["decode_ms"], 1))
+            tokens = np.array(picked, dtype="i")
+        line = {
+            "case": case,
+            **more,
+            "load_seconds": round(loaded, 3),
+            "generate_ms": rounds,
+            "prompt_ms": prompts,
+            "new_tokens_ms": decodes,
+            "mapped_bytes_by_rank": model.mapped_bytes_by_rank(),
+            "host_weight_bytes": runtime.host_weight_bytes_by_model([model])[0],
+            "dispatch": model.dispatch,
+        }
+        if reference:
+            same = tokens == reference[0]
+            line["tokens_equal"] = bool(same.all())
+            line["first_other_token"] = None if same.all() else int(np.argmin(same))
+        else:
+            reference.append(tokens)
+        record(line)
+        model.close()
+
     def run(case: str, method: str, granted: list[int]) -> None:
         declared = {**weights, "tp_ranks": len(granted)} if method == "tp" else weights
         with runtime.managed_grant([declared], ranks=len(granted)) as grant:
@@ -94,6 +136,20 @@ def main() -> None:
                 grant.assign(backend, nbytes)
             where: Any = used[0] if method == "single" else used
             started = time.perf_counter()
+            if args.kind == "qwen3_llm.generation":
+                model = runtime.DinksterLlmEngine(
+                    tuple(used), args.checkpoint, grant=grant, mode=method
+                )
+                loaded = time.perf_counter() - started
+                grant.loaded(model)
+                admitted = {
+                    "method": method,
+                    "granted": granted,
+                    "host_required": grant.required,
+                    "host_persistent": grant.persistent,
+                }
+                generate(case, model, grant, loaded, admitted)
+                return
             if qwen_image:
                 encoder = runtime.DinksterQwenImageTextEncoder(
                     where, args.checkpoint, grant=grant, method=method
@@ -139,6 +195,13 @@ def main() -> None:
             record(line)
             encoder.close()
 
+    if args.kind == "qwen3_llm.generation":
+        # A backend serves loads without a grant or managed calls, never both.
+        own = runtime.DinksterBackend(budget_gib=capacity[0] / GIB, device_ordinal=0)
+        started = time.perf_counter()
+        direct = runtime.DinksterLlmEngine(own, args.checkpoint)
+        generate("direct", direct, None, time.perf_counter() - started, {"method": "single"})
+        del direct, own
     run("resident", "single", capacity[:1])
     run("offload", "single", [small])
     if devices == 2:
