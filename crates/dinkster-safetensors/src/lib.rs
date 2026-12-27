@@ -105,15 +105,20 @@ pub enum QuantSpec {
 
 pub type WeightArchive = SafetensorsFile;
 
-// Tela keeps the original diffusion prefix on dense tensors but exports bare block keys.
+// Tela exports both mixed prefixes and self-contained, fully prefixed NVFP4 files.
 // Normalize after reading either header representation, leaving the sidecar in file order.
 fn normalize_tela_names(
     metadata: &HashMap<String, String>,
     tensors: &mut HashMap<String, TensorMeta>,
 ) -> Result<()> {
-    if !matches!(metadata.get("format").map(String::as_str), Some("tela_w4a4_v1" | "nvfp4"))
-        || !tensors.keys().any(|k| k.starts_with("blocks."))
-    {
+    let format = metadata.get("format").map(String::as_str);
+    if !matches!(format, Some("tela_w4a4_v1" | "nvfp4")) {
+        return Ok(());
+    }
+    let self_contained = format == Some("nvfp4")
+        && metadata.get("self_contained").is_some_and(|v| v == "true")
+        && metadata.get("cache_tag").is_some_and(|tag| tag.contains("nvfp4_hsvd"));
+    if !self_contained && !tensors.keys().any(|k| k.starts_with("blocks.")) {
         return Ok(());
     }
     for (key, mut meta) in std::mem::take(tensors) {
@@ -1864,6 +1869,39 @@ pub fn deterministic_layer_seed(key: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tela_nvfp4_prefixed_blocks_keep_their_metadata() {
+        let dir = std::env::temp_dir().join(format!("dk_tela_nvfp4_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("prefixed.safetensors");
+        let metadata = [
+            ("format", "nvfp4"),
+            ("self_contained", "true"),
+            ("cache_tag", "h3_nvfp4_hsvd_r32_v3|fixture"),
+            ("hadamard", "none"),
+        ];
+        let mut entries = [
+            RawSafetensorEntry { name: "model.diffusion_model.blocks.0.norm1.weight", dtype: "F32", shape: &[1], data: &3_f32.to_le_bytes() },
+            RawSafetensorEntry { name: "model.diffusion_model.final_layer.bias", dtype: "F32", shape: &[1], data: &7_f32.to_le_bytes() },
+        ];
+        write_raw_safetensors(&path, &metadata, &entries).unwrap();
+        for cached in [false, true] {
+            let (st, hit) = SafetensorsFile::open_with_dkst_cache(&path, &dir).unwrap();
+            assert_eq!(hit, cached);
+            assert_eq!(st.read_f32_vec("blocks.0.norm1.weight").unwrap(), [3.0]);
+            assert_eq!(st.read_f32_vec("final_layer.bias").unwrap(), [7.0]);
+            for (key, value) in metadata {
+                assert_eq!(st.metadata_str(key), Some(value));
+            }
+        }
+        write_raw_safetensors(&path, &metadata[..1], &entries).unwrap();
+        assert!(SafetensorsFile::open(&path).unwrap().contains(entries[0].name));
+        entries[1].name = "diffusion_model.blocks.0.norm1.weight";
+        write_raw_safetensors(&path, &metadata, &entries).unwrap();
+        assert!(SafetensorsFile::open(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn tela_mixed_keys_resolve_without_shadowing_dense_weights() {
