@@ -488,7 +488,8 @@ extern "C" {
 // Identity swizzles only: Stream-K may allocate more workspace than the tile owns.
 bool dk_grouped_bf16_tile(const int8_t* a, const int8_t* b, const float* rows, const float* channels,
                           const float* bias, void* out, int m, int n, int k, int stride, int epilogue, cudaStream_t stream) {
-    using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>;
+    // Visit neighboring output columns together to reuse activation rows across threadblocks.
+    using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>;
     auto select = [&](auto mode) {
         using Wide = FusedInt8Gemm<cutlass::bfloat16_t,128,256,64,64,64,64,3,cutlass::arch::Sm80,false,16,Swizzle,true,decltype(mode)::value>;
         using Narrow = FusedInt8Gemm<cutlass::bfloat16_t,128,128,64,64,64,64,4,cutlass::arch::Sm80,false,16,Swizzle,true,decltype(mode)::value>;
