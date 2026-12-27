@@ -63,6 +63,49 @@ fn required_splits_allow_streaming_but_never_substitute_another_method() {
     }
 }
 
+/// `exact:N` fixes how many devices a sample runs on, not its split. A preferred split
+/// that the grants rule out gives way to split CFG on that many devices and says why,
+/// the selection fails when that many cannot run, and a required split never gives way.
+#[test]
+fn an_exact_count_binds_the_devices_of_a_fallback_and_a_required_split_has_none() {
+    let all = |_, _| true;
+    let small = |device| format!("GPU {device}'s memory grant keeps too little of the model on it");
+    let short = "the GPUs' memory grants together cannot hold the model's weights";
+    let ran = |devices: &[usize], reason: &str| ("guidance", devices.to_vec(), reason.to_string());
+    let refused = |strategy: &str, cfg, budgets: &[usize], linked: bool| {
+        let granted = RankBudgets { granted: budgets, whole: 100 };
+        let access = |_, _| linked;
+        select_ranks(&request(strategy, H3_HEADS, cfg), budgets.len(), Some(granted), access)
+            .map(|selection| selection.split(false))
+            .unwrap_err()
+            .to_string()
+    };
+
+    // Granted alike less than the model, a head split gives way as it does without a
+    // count. Granted unequally, the count keeps the device a plain preference leaves out.
+    assert_eq!(placed(&request("exact:2:sequence", H3_HEADS, 3.0), &[50, 50], all), ran(&[0, 1], &small(0)));
+    assert_eq!(placed(&request("exact:2:sequence", H3_HEADS, 3.0), &[50, 100], all), ran(&[0, 1], &small(0)));
+    assert_eq!(
+        placed(&request("sequence", H3_HEADS, 3.0), &[50, 100], all),
+        ("single", vec![1], small(0))
+    );
+    let (split, devices, reason) = placed(&request("exact:2:weights", H3_HEADS, 3.0), &[40, 50], all);
+    assert_eq!((split, devices), ("guidance", vec![0, 1]));
+    assert!(reason.starts_with(short), "{reason}");
+
+    // One prediction a step has nothing for a second device to run.
+    for strategy in ["exact:2:sequence", "exact:2:weights"] {
+        let alone = refused(strategy, 1.0, &[40, 50], true);
+        assert!(alone.starts_with("Requested exactly 2 GPUs, but single uses 1"), "{alone}");
+    }
+    // A required split with a count fails with the reason, and runs when it can.
+    let cut = refused("exact:2:require:weights", 3.0, &[40, 50], true);
+    assert!(cut.starts_with("Cannot run required GPU strategy weights") && cut.contains(short), "{cut}");
+    let unlinked = refused("exact:2:require:sequence", 3.0, &[50, 50], false);
+    assert!(unlinked.starts_with("Cannot run required GPU strategy sequence"), "{unlinked}");
+    assert_eq!(placed(&request("exact:2:require:sequence", H3_HEADS, 3.0), &[50, 50], all).0, "sequence");
+}
+
 #[test]
 fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
     let all = |_, _| true;
@@ -1200,6 +1243,14 @@ fn a_sample_under_budgets_runs_the_split_and_the_ranks_its_plan_chose() -> Resul
     assert_eq!((reported, ran), (told(&[0, 1], "guidance", &small(0)), vec![1, 1]));
     let (reported, _) = sampled(&[0, 1], Some(&[100, 100]), "sequence")?;
     assert_eq!(reported, told(&[0, 1], "guidance", unlinked));
+    // An exact count is a number of devices: the head split gives way the same, and the
+    // device a preference without a count would leave out for its grant runs too.
+    for granted in [[50, 50], [50, 100]] {
+        let (reported, ran) = sampled(&[0, 1], Some(&granted), "exact:2:sequence")?;
+        assert_eq!((reported, ran), (told(&[0, 1], "guidance", &small(0)), vec![1, 1]), "{granted:?}");
+    }
+    let (reported, ran) = sampled(&[0, 1], Some(&[50, 100]), "sequence")?;
+    assert_eq!((reported, ran), (told(&[1], "single", &small(0)), vec![0, 2]));
     // A required head split and a call with no budgets are tried whatever is granted.
     let refused = sampled(&[0, 1], Some(&[50, 50]), "require:sequence").unwrap_err().to_string();
     assert!(refused.contains(unlinked), "{refused}");

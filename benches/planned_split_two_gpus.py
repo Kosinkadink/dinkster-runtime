@@ -11,6 +11,13 @@ the two are handed over. The sampler has to report the places of the ranks that 
 among the devices it was handed and the reason its plan gave. Every output is compared
 with one device.
 
+A count (`exact:2:`) fixes the devices and not the split: a preferred head split at low
+grants, and a preferred weights split on grants that together hold less than the
+weights, have to run as split CFG on both devices with the plan's reason, also when one
+device is granted less than the other. With `require:` such a weights split has to be
+refused by the plan and by the sampler with the same reason, and nothing runs in its
+place.
+
 The head splits at low grants run before any split CFG at low grants: in the other
 order the head split does not finish (Kosinkadink/comfy-vibe-station#2911).
 
@@ -74,6 +81,8 @@ def main() -> None:
     parser.add_argument("--direct", action="store_true")
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--low-gib", type=float, default=13.0, help="a limit below the whole model")
+    parser.add_argument("--small-gib", type=float, default=8.0,
+                        help="a limit two devices together hold less than the weights with")
     parser.add_argument("--model",
                         default="diffusion_models/research-data3/minimax_h3_ref2va_int8_convrot.safetensors")
     args = parser.parse_args()
@@ -86,8 +95,9 @@ def main() -> None:
     latent = {"video": [1, 24, 17, 45, 80], "audio": [1, 32, 2, 93]}
     capacity, low = runtime.cuda_device_capacity(0), int(args.low_gib * GIB)
     whole = runtime.host_demand(weights)["streamed"]
-    if low >= whole:
-        raise SystemExit(f"--low-gib has to be below the whole model, {whole / GIB:.2f} GiB")
+    small = int(args.small_gib * GIB)
+    if low >= whole or 2 * small >= whole:
+        raise SystemExit(f"--low-gib and twice --small-gib have to be below the whole model, {whole / GIB:.2f} GiB")
 
     def sample(engine: Any, backends: Any, timed: Timed, grant: Any, strategy: str) -> np.ndarray:
         video, audio = engine.sample_av(
@@ -147,6 +157,20 @@ def main() -> None:
              "single", (0, 1)),
             ("split CFG, whole then low grant, both devices handed over, second first",
              (capacity, low), "auto", "single", (1, 0)),
+            ("head split preferred on exactly two, low equal grants", (low, low), "exact:2:sequence",
+             "guidance", None),
+            ("head split preferred on exactly two, low then whole grant", (low, capacity),
+             "exact:2:sequence", "guidance", None),
+            ("head split required on exactly two, low equal grants", (low, low),
+             "exact:2:require:sequence", "sequence", None),
+            ("weights split preferred on exactly two, grants below the weights", (small, small),
+             "exact:2:weights", "guidance", None),
+        )
+        # A required split that cannot run: label, limits, strategy, and the reason both
+        # the plan and the sampler have to give.
+        refused = (
+            ("weights split required on exactly two, grants below the weights", (small, small),
+             "exact:2:require:weights", "memory grants together cannot hold the model's weights"),
         )
         engine: Any = None
         try:
@@ -200,6 +224,40 @@ def main() -> None:
                     failures.append(f"{label} planned {plan} and reported {told}")
                 if record["max_abs_difference"]:
                     failures.append(f"{label} differs from one device")
+            for label, limits, strategy, reason in refused:
+                for rank in range(len(engine.backends)):
+                    engine.park_rank(rank)
+                record = {"call": label, "strategy": strategy,
+                          "limits_gib": [round(limit / GIB, 2) for limit in limits]}
+                try:
+                    plan = runtime.sampling_ranks(
+                        weights, list(limits), steps, cfg, list(latent.values()), strategy=strategy,
+                    )
+                    record["planned"] = {"devices": list(plan.devices), "split": plan.split}
+                except RuntimeError as error:
+                    record["plan_refused"] = str(error)
+                with runtime.managed_grant(
+                    weights, models=(engine,), factors=(engine,), ranks=len(both),
+                    schedule=(steps, "res_multistep"),
+                    conditioning={"cfg": cfg, "positive": {"shape": list(text.shape)},
+                                  "negative": {"shape": list(text.shape)}},
+                    latent=latent,
+                ) as grant:
+                    for backend in both:
+                        grant.assign(backend, limits[backend.device_ordinal])
+                    engine.ensure_backends(both, grant)
+                    grant.loaded(engine)
+                    timed = Timed()
+                    try:
+                        sample(engine, tuple(both), timed, grant, strategy)
+                        record["ran"] = timed.record()["ran"]
+                    except RuntimeError as error:
+                        record["sample_refused"] = str(error)
+                results.append(record)
+                print(json.dumps(record), flush=True)
+                for told in ("plan_refused", "sample_refused"):
+                    if reason not in record.get(told, ""):
+                        failures.append(f"{label}: expected {told} with '{reason}', got {record}")
         finally:
             if engine is not None:
                 engine.close()
