@@ -255,6 +255,10 @@ pub struct RankSelection {
     pub declined: Option<RankReason>,
     /// Why fewer devices run than were offered.
     pub limit: Option<RankReason>,
+    /// The first device of a Ring split, by its place in the offer, that has no direct
+    /// link to those before it: the split passes keys and values from one device to the
+    /// next through host memory.
+    pub through_host: Option<usize>,
 }
 
 impl RankSelection {
@@ -271,7 +275,8 @@ impl RankSelection {
         }
     }
 
-    /// Empty when the requested split runs on every offered device.
+    /// Empty when the requested split runs on every offered device as it would over
+    /// direct links.
     pub fn reason(&self) -> String {
         self.reason_naming(|place| place)
     }
@@ -280,8 +285,15 @@ impl RankSelection {
     pub fn reason_naming(&self, name: impl Fn(usize) -> usize) -> String {
         // One cause can both decline the request and limit what runs in its place.
         let limit = self.limit.filter(|&limit| Some(limit) != self.declined);
-        let parts: Vec<_> =
+        let mut parts: Vec<_> =
             self.declined.iter().chain(&limit).map(|r| r.naming(&name).to_string()).collect();
+        if let Some(place) = self.through_host {
+            parts.push(format!(
+                "GPU {} has no usable direct link to the GPUs before it, so Ring passes keys \
+                 and values through host memory",
+                name(place)
+            ));
+        }
         parts.join("; ")
     }
 }
@@ -388,13 +400,15 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
         }
     }
 
-    /// The devices of a requested sequence split and why they are fewer than offered,
-    /// or why the split cannot run.
+    /// The devices of a requested sequence split, why they are fewer than offered, and
+    /// the first of them a Ring split reaches through host memory
+    /// (`RankSelection::through_host`), or why the split cannot run.
+    #[allow(clippy::type_complexity)]
     fn sequence(
         &self,
         request: &RankRequest<'_>,
         offered: usize,
-    ) -> std::result::Result<(Vec<usize>, Option<RankReason>), RankReason> {
+    ) -> std::result::Result<(Vec<usize>, Option<RankReason>, Option<usize>), RankReason> {
         use RankReason as Reason;
         let heads = request.sequence_heads.ok_or(Reason::NoSequenceSplit)?;
         if request.rounds_by_share {
@@ -410,13 +424,21 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
             return Err(Reason::OneDevice);
         }
         let ring = matches!(request.requested.mode, MultiGpuDiffusionMode::Ring { .. });
-        // Sequence splitting needs a direct link in both directions between every pair.
-        let linked = (1..self.roomy.len())
-            .find(|&next| {
-                let (peers, device) = (&self.roomy[..next], self.roomy[next]);
-                peers.iter().any(|&peer| !(self.access)(device, peer) || !(self.access)(peer, device))
-            })
-            .unwrap_or(self.roomy.len());
+        // The first device without a direct link in both directions to those before it.
+        let unlinked = (1..self.roomy.len()).find(|&next| {
+            let (peers, device) = (&self.roomy[..next], self.roomy[next]);
+            peers.iter().any(|&peer| !(self.access)(device, peer) || !(self.access)(peer, device))
+        });
+        // A head split writes from a kernel into every peer's memory, so it needs that
+        // link between every pair. Ring only hands one device's keys and values to the
+        // next, which it also does through host memory. What that costs a step is not
+        // measured, so only a required Ring runs without the link; a preference for
+        // Ring gives way as a head split does.
+        let through_host = unlinked.filter(|_| ring && request.requested.required);
+        let linked = match through_host {
+            Some(_) => self.roomy.len(),
+            None => unlinked.unwrap_or(self.roomy.len()),
+        };
         let outside = match self.roomy.get(linked) {
             Some(&rank) => Reason::PeerAccess { rank },
             None => self.outside(),
@@ -442,11 +464,15 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
         } else {
             (2..=linked).rev().find(|&n| heads.is_multiple_of(n))
         };
+        let through_host = through_host.map(|next| self.roomy[next]);
         match ranks {
             Some(ranks) if ranks < linked => {
-                Ok((self.roomy[..ranks].to_vec(), Some(Reason::Heads { heads, ranks: linked })))
+                Ok((self.roomy[..ranks].to_vec(), Some(Reason::Heads { heads, ranks: linked }), None))
             }
-            Some(ranks) => Ok((self.roomy[..ranks].to_vec(), (ranks < offered).then_some(outside))),
+            Some(ranks) => {
+                let limit = (ranks < offered).then_some(outside);
+                Ok((self.roomy[..ranks].to_vec(), limit, through_host))
+            }
             None if linked >= 2 => Err(Reason::Heads { heads, ranks: linked }),
             None => Err(outside),
         }
@@ -462,7 +488,9 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
 /// hold the model. `access` says whether one offered device can read another's memory
 /// directly.
 ///
-/// Sequence and weights splits run only on request. A weights split takes every device
+/// Sequence and weights splits run only on request. A head split, and a preference for
+/// Ring, take only devices with direct links between them. A required Ring takes
+/// devices without them too, and passes keys and values through host memory. A weights split takes every device
 /// that was granted memory, in the order offered, which is its stage order. Otherwise
 /// active windows are shared out first, then the two predictions of CFG. An unavailable
 /// preference falls back in that order. A required split fails instead, including when
@@ -512,13 +540,13 @@ fn choose_split(
         MultiGpuDiffusionMode::Window => request.windows.is_none().then_some(Reason::NoWindows),
         mode @ MultiGpuDiffusionMode::Blocks => match offer.blocks(request, offered)? {
             Ok((devices, limit)) => {
-                return Ok(RankSelection { mode, devices, declined: None, limit })
+                return Ok(RankSelection { mode, devices, declined: None, limit, through_host: None })
             }
             Err(reason) => Some(reason),
         },
         mode => match offer.sequence(request, offered) {
-            Ok((devices, limit)) => {
-                return Ok(RankSelection { mode, devices, declined: None, limit })
+            Ok((devices, limit, through_host)) => {
+                return Ok(RankSelection { mode, devices, declined: None, limit, through_host })
             }
             Err(reason) => Some(reason),
         },
@@ -554,7 +582,7 @@ fn choose_split(
         None if wanted <= lanes => cause,
         None => offer.outside(),
     });
-    Ok(RankSelection { mode: MultiGpuDiffusionMode::Auto, devices, declined, limit })
+    Ok(RankSelection { mode: MultiGpuDiffusionMode::Auto, devices, declined, limit, through_host: None })
 }
 
 /// Raw model calls already supply the timestep. Only sampler calls need sigma conversion.
@@ -1390,6 +1418,14 @@ impl UniversalMultiGpuEngine {
                 }
                 Ok(())
             });
+            // A sequence split notes here each method the sample names without a
+            // schedule that it replaced with exact attention.
+            let replaced = mode.is_sequence().then(Arc::<dinkster_kernels::ExchangeRecord>::default);
+            let noting = replaced.as_ref().map(|replaced| {
+                let mut attention = dinkster_nn::current_attention_step_context();
+                attention.replaced = Some(replaced.clone());
+                attention.install()
+            });
             let output = loaded.and_then(|()| sample_gang(
                 &mut models,
                 mode,
@@ -1404,6 +1440,13 @@ impl UniversalMultiGpuEngine {
                 neg_cond,
                 window_layers,
             ));
+            drop(noting);
+            let replaced = replaced.map(|replaced| replaced.replaced()).unwrap_or_default();
+            if output.is_ok() && !replaced.is_empty() {
+                let said = std::iter::once(reason.clone()).filter(|reason| !reason.is_empty());
+                let reasons: Vec<String> = said.chain(replaced).collect();
+                dispatch(stages, selection.split(plan.is_some()), reasons.join("; "))?;
+            }
             if !controls.is_empty() {
                 for model in models {
                     model.backend().bind_thread();

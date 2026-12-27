@@ -9,7 +9,7 @@ use dinkster_hal::multigpu::MultiGpuCommClique;
 use dinkster_hal::{BackendKind, BackendRegistry, CudaBackend, VmmAllocation};
 use dinkster_kernels::{
     dk_set_attention_workspace, exchange_ck_int8_attn_bf16, flash_attn_bf16_strided_out_checked,
-    AttentionPrecisionPolicy, AttentionSchedule, AttentionStepContext,
+    AttentionPrecisionPolicy, AttentionSchedule, AttentionStepContext, ExchangeRecord,
 };
 use dinkster_nn::multigpu_primitives::{
     exec_usp2d_attention_bf16_strided_out, run_sequence_ranks, settle_rank_pass,
@@ -268,6 +268,16 @@ fn scheduled<T>(schedule: &str, run: impl FnOnce() -> Result<T>) -> Result<(T, V
     Ok((result, serde_json::from_str(&schedule.report()?)?))
 }
 
+/// Runs `run` for a sample that names INT8 attention without a schedule, and returns its
+/// result with what its exchanges say gave way to exact attention.
+fn naming<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, Vec<String>)> {
+    let record = Arc::new(ExchangeRecord::default());
+    let mut step = AttentionStepContext::new(AttentionPrecisionPolicy::CkInt8, 0, 1);
+    step.replaced = Some(record.clone());
+    let _installed = step.install();
+    Ok((run()?, record.replaced()))
+}
+
 #[test]
 fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
     if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
@@ -301,10 +311,11 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
         let rounding = apart(&int8, &exact);
         assert!(rounding > 0.002 && rounding < 0.08, "INT8 on one rank is {rounding} from exact");
 
+        // The method named without a schedule. Nothing gave way to exact attention.
         let named = |config| {
-            let step = AttentionStepContext::new(AttentionPrecisionPolicy::CkInt8, 0, 1);
-            let _installed = step.install();
-            divided(&backends, config, &rows)
+            let (out, replaced) = naming(|| divided(&backends, config, &rows))?;
+            assert_eq!(replaced, [""; 0]);
+            Ok::<_, anyhow::Error>(out)
         };
 
         // Each rank of a head split runs whole attention for its heads over the keys
@@ -397,5 +408,16 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
     assert_eq!(schedule.report()?, "[]");
     // The ranks run the next pass.
     assert_eq!(divided(&backends, config, &short)?, split);
+    // Named without a schedule, the method gives way on every rank of either exchange,
+    // and a sampler that asks is told.
+    for (config, exchange) in [(config, "ring"), (Usp2dConfig::new(2, 1, false)?, "ulysses")] {
+        let (out, replaced) = naming(|| divided(&backends, config, &short))?;
+        assert_eq!(out, divided(&backends, config, &short)?, "{exchange}");
+        let told = format!(
+            "ck_int8 attention gave way to exact attention in {exchange}: Sequence is below \
+             the quantized attention threshold"
+        );
+        assert_eq!(replaced, [told]);
+    }
     Ok(())
 }

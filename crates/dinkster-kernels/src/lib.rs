@@ -10,7 +10,7 @@ use std::ffi::c_void;
 mod attention_schedule;
 pub use attention_schedule::{
     exchange_attention, exchange_ck_int8_attn_bf16, AttentionSchedule, AttentionSite,
-    ExchangeAttention, ExchangePlan, PassAttention,
+    ExchangeAttention, ExchangePlan, ExchangeRecord, PassAttention,
 };
 
 pub mod dispatch;
@@ -22,6 +22,20 @@ pub mod trace;
 
 pub mod vtable;
 pub use vtable::{active_kernel_vtable, kernel_vtable_for, KernelVtable};
+
+/// Execute a packed Tela projection. All buffers must remain valid through stream completion.
+pub unsafe fn dk_tela_w4a8(params: &vtable::TelaW4A8, stream: *mut c_void) -> Result<()> {
+    let table = active_kernel_vtable();
+    let Some(run) = table.tela_w4a8 else {
+        bail!("Tela W4A8 unavailable on {:?}", table.kind);
+    };
+    trace::note("dk_tela_w4a8");
+    let rc = run(params, stream);
+    if rc != 0 {
+        bail!("Tela W4A8 failed on {:?} with code {rc}", table.kind);
+    }
+    Ok(())
+}
 
 /// Draw from the full vocabulary using the current generation's token history.
 /// All pointers must belong to the active backend and remain valid through stream completion.
@@ -2116,8 +2130,11 @@ pub fn set_default_attention_policy(policy: AttentionPrecisionPolicy) {
 #[derive(Debug, Clone)]
 pub struct AttentionStepContext {
     pub schedule: Option<std::sync::Arc<AttentionSchedule>>,
-    /// Set by `for_exchange` for the ranks of a sequence exchange under a schedule.
+    /// Set by `for_exchange` for the ranks of a sequence exchange.
     pub exchange: Option<std::sync::Arc<ExchangePlan>>,
+    /// Where sequence exchanges note a method named without a schedule that they
+    /// replaced with exact attention.
+    pub replaced: Option<std::sync::Arc<ExchangeRecord>>,
     pub site: AttentionSite,
     pub active: bool,
     pub policy: AttentionPrecisionPolicy,
@@ -2131,6 +2148,7 @@ impl Default for AttentionStepContext {
         Self {
             schedule: None,
             exchange: None,
+            replaced: None,
             site: AttentionSite::SelfAttention,
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
@@ -2152,6 +2170,7 @@ impl AttentionStepContext {
         Self {
             schedule: None,
             exchange: None,
+            replaced: None,
             site: AttentionSite::SelfAttention,
             active: true,
             policy: options.policy,
@@ -2238,6 +2257,7 @@ std::thread_local! {
         const { std::cell::RefCell::new(AttentionStepContext {
             schedule: None,
             exchange: None,
+            replaced: None,
             site: AttentionSite::SelfAttention,
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,

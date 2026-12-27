@@ -591,7 +591,7 @@ impl PhysicalVmmPool {
     /// application is asked first: what it keeps loaded is not in use, and giving it up
     /// costs the running model nothing. With the device idle it is the host that asks, so
     /// only the registered holders are asked, newest first.
-    pub(crate) fn reclaim(&self, bytes: usize, idle: bool, only_be: Option<&CudaBackend>) -> usize {
+    pub(crate) fn reclaim(&self, bytes: usize, idle: bool, only_be: Option<&CudaBackend>) -> Result<usize> {
         let only_ctx = only_be.map(ctx_key);
         let holders: Vec<Arc<dyn VramReclaimer>> = {
             let list = self.holders.lock().unwrap();
@@ -615,26 +615,30 @@ impl PhysicalVmmPool {
                 }
             }
         }
-        for holder in &holders {
-            if freed >= bytes {
-                break;
+        // Count earlier releases even when a later holder reports failed device work.
+        let result = (|| {
+            for holder in &holders {
+                if freed >= bytes {
+                    break;
+                }
+                freed += holder.reclaim_idle_scratch()?;
             }
-            freed += holder.reclaim_idle_scratch();
-        }
-        for holder in &holders {
-            if freed >= bytes {
-                break;
+            for holder in &holders {
+                if freed >= bytes {
+                    break;
+                }
+                freed += holder.reclaim(bytes - freed, idle)?;
             }
-            freed += holder.reclaim(bytes - freed, idle);
-        }
-        for holder in &holders {
-            if freed >= bytes {
-                break;
+            for holder in &holders {
+                if freed >= bytes {
+                    break;
+                }
+                freed += holder.give_way()?;
             }
-            freed += holder.give_way();
-        }
+            Ok(freed)
+        })();
         self.reclaimed.fetch_add(freed as u64, Ordering::Relaxed);
-        freed
+        result
     }
 
     /// Releases idle workspaces and has idle weight arenas give memory back whenever
@@ -665,20 +669,20 @@ impl PhysicalVmmPool {
             if !self.is_wddm_vram_clamped(be) {
                 break;
             }
-            freed += holder.reclaim_idle_scratch();
+            freed += holder.reclaim_idle_scratch().unwrap_or(0);
         }
         for holder in &holders {
             let owed = self.wddm_overcommit_bytes(be);
             if owed == 0 {
                 break;
             }
-            freed += holder.reclaim(owed, true);
+            freed += holder.reclaim(owed, true).unwrap_or(0);
         }
         for holder in &holders {
             if !self.is_wddm_vram_clamped(be) {
                 break;
             }
-            freed += holder.give_way();
+            freed += holder.give_way().unwrap_or(0);
         }
         if freed > 0 {
             self.reclaimed.fetch_add(freed as u64, Ordering::Relaxed);
@@ -718,7 +722,7 @@ impl PhysicalVmmPool {
             .vram_budget_bytes()
             .saturating_sub(be.allocated_vram_bytes());
         let only_be = (budget_left < be.free_hardware_vram_bytes()).then_some(be);
-        drained + self.reclaim(bytes - drained, idle, only_be)
+        drained + self.reclaim(bytes - drained, idle, only_be).unwrap_or(0)
     }
 
     /// Asks for `bytes` for a model of `be` that is about to run and holds no addresses yet.
@@ -824,7 +828,7 @@ impl PhysicalVmmPool {
             }
         }
         let _restore = Restore(WANTED.replace(Some((ctx_key(be), keep))));
-        self.reclaim(short, false, only_be)
+        self.reclaim(short, false, only_be).unwrap_or(0)
     }
 
     /// Has idle host copies give way before `bytes` of new device memory are created, when
@@ -1188,7 +1192,7 @@ impl PhysicalVmmPool {
             }
             // A budget refusal is answered only by this backend's own holders.
             let only_be = (rc == -100).then_some(be);
-            if self.reclaim(bytes + 2 * be.vmm_granularity(), false, only_be) == 0 {
+            if self.reclaim(bytes + 2 * be.vmm_granularity(), false, only_be)? == 0 {
                 break;
             }
         }
@@ -1328,7 +1332,7 @@ impl PhysicalVmmPool {
         let out = match first {
             Ok(out) => Ok(out),
             Err(e) => {
-                if self.reclaim(bytes + 2 * be.vmm_granularity(), false, None) > 0 {
+                if self.reclaim(bytes + 2 * be.vmm_granularity(), false, None)? > 0 {
                     admit()
                 } else {
                     Err(e)
@@ -1465,14 +1469,14 @@ mod tests {
     }
 
     impl VramReclaimer for SpilledHolder {
-        fn reclaim(&self, bytes: usize, _idle: bool) -> usize {
+        fn reclaim(&self, bytes: usize, _idle: bool) -> Result<usize> {
             self.asked.lock().unwrap().push(bytes);
-            self.gives(bytes)
+            Ok(self.gives(bytes))
         }
 
-        fn give_way(&self) -> usize {
+        fn give_way(&self) -> Result<usize> {
             self.left_whole.store(true, Ordering::Relaxed);
-            self.gives(usize::MAX)
+            Ok(self.gives(usize::MAX))
         }
     }
 
@@ -1806,7 +1810,7 @@ mod tests {
     }
 
     impl VramReclaimer for WeightPages {
-        fn reclaim(&self, bytes: usize, _idle: bool) -> usize {
+        fn reclaim(&self, bytes: usize, _idle: bool) -> Result<usize> {
             let mut range = self.range.lock().unwrap();
             let mut freed = 0usize;
             let mut at = 0usize;
@@ -1814,7 +1818,7 @@ mod tests {
                 freed += range.unmap(at);
                 at += self.page;
             }
-            freed
+            Ok(freed)
         }
     }
 
@@ -1990,7 +1994,7 @@ mod tests {
             page: usize,
         }
         impl VramReclaimer for Holder {
-            fn reclaim(&self, bytes: usize, idle: bool) -> usize {
+            fn reclaim(&self, bytes: usize, idle: bool) -> Result<usize> {
                 assert!(idle);
                 std::thread::scope(|s| {
                     s.spawn(|| self.other.lock().unwrap().unmap())
@@ -2002,7 +2006,7 @@ mod tests {
                     *own = VmmAllocation::alloc_for(&self.be, self.page, PoolUse::Weights).unwrap();
                 }
                 // An optimistic holder claims success even when it kept the last page.
-                bytes
+                Ok(bytes)
             }
         }
         let _device = crate::device_test_guard();

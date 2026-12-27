@@ -5568,7 +5568,10 @@ def sampling_ranks(
     the most. The sampler takes the devices it is granted in their order.
 
     `strategy` is a split's name, `require:` before it to fail when it cannot run, and
-    `exact:N:` before that to fail unless N devices run. `weights` splits the model's
+    `exact:N:` before that to fail unless N devices run. `sequence`, and `ring` as a
+    preference, run only on devices with direct links between them. A required `ring`
+    or `ring_fp8` also runs on devices without them: it passes keys and values through
+    host memory, and the reason says so. `weights` splits the model's
     blocks over every device that was granted memory, in the order they are offered, and
     takes the relative share of each after a colon, as in `weights:2,1`: one share for
     each device of the split. Required shares run the cut they name, each device ending at

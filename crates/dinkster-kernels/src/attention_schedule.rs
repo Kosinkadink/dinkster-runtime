@@ -61,8 +61,26 @@ struct Dispatch {
 /// What the sequence exchange of one pass runs in each block, settled before a rank starts.
 #[derive(Debug)]
 pub struct ExchangePlan {
-    /// By block: exact attention, or a method every rank runs inside the exchange.
-    methods: Vec<Method>,
+    /// By block: a method every rank runs inside the exchange, exact attention on every
+    /// rank, or nothing settled.
+    methods: Vec<Option<Method>>,
+}
+
+/// What a sample's sequence-split passes ran in place of a method the sample names
+/// without a schedule, which reports nothing by itself. A sampler that wants to know
+/// sets one in the step context (`AttentionStepContext::replaced`).
+#[derive(Debug, Default)]
+pub struct ExchangeRecord(Mutex<BTreeSet<(&'static str, &'static str, &'static str)>>);
+
+impl ExchangeRecord {
+    /// A clause for each method an exchange replaced with exact attention, and why.
+    pub fn replaced(&self) -> Vec<String> {
+        let replaced = self.0.lock().unwrap();
+        let clause = |(method, exchange, reason): &(&str, &str, &str)| {
+            format!("{method} attention gave way to exact attention in {exchange}: {reason}")
+        };
+        replaced.iter().map(clause).collect()
+    }
 }
 
 /// The methods a sequence exchange can run in place of exact attention. Ulysses runs
@@ -75,8 +93,10 @@ fn exchange_runs(method: Method) -> bool {
 /// What one rank runs for the exchange of the block it is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExchangeAttention {
-    /// The exchange's own exact call. Without a schedule, a whole-head call follows the
-    /// sample's one method as a call outside an exchange does.
+    /// Nothing was settled: Ring makes its own exact call, and a whole-head call is
+    /// dispatched as a call outside an exchange is.
+    Unsettled,
+    /// Exact attention on every rank.
     Exact,
     CkInt8,
 }
@@ -275,6 +295,13 @@ impl AttentionSchedule {
 }
 
 impl AttentionStepContext {
+    /// The context for a call that runs exact attention whatever the sample names.
+    pub fn exact(mut self) -> Self {
+        self.policy = Method::AutoExact;
+        self.options = AttentionOptions::from_policy(self.policy);
+        self
+    }
+
     /// Settle the whole logical pass before any rank starts. `calls` are the attention
     /// calls every block of it makes on every rank.
     ///
@@ -286,9 +313,11 @@ impl AttentionStepContext {
     /// pass, in the exchange or in a call a rank makes by itself, refuses the pass before
     /// a block is recorded, so the report never lists blocks of a pass that did not run.
     ///
-    /// Without a schedule nothing is reported, and the exchange follows the sample's one
-    /// method where every rank can run it. Where one cannot, Ring runs exact attention
-    /// and a whole-head call is dispatched as a call outside an exchange is.
+    /// Without a schedule the exchange follows the sample's one method where it has a
+    /// kernel for it and every rank can run it. Where it has the kernel and a rank
+    /// cannot, every rank runs exact attention. Where it has none, Ring runs exact
+    /// attention and a whole-head call is dispatched as a call outside an exchange is.
+    /// Each replacement by exact attention is noted in `self.replaced`, when one is set.
     pub fn for_exchange(
         mut self,
         blocks: usize,
@@ -336,7 +365,7 @@ impl AttentionStepContext {
                     );
                 }
             }
-            let mut methods = vec![Method::AutoExact; blocks];
+            let mut methods = vec![Some(Method::AutoExact); blocks];
             for (block, requested) in requested.into_iter().enumerate() {
                 if !exchange_runs(requested) {
                     let reason = replaced(&requested)
@@ -347,18 +376,34 @@ impl AttentionStepContext {
                 } else {
                     let kernel = Some(requested.as_str());
                     plan.record_kernel(&self, block, requested, actual, kernel, None);
-                    methods[block] = requested;
+                    methods[block] = Some(requested);
                 }
             }
             self.exchange = Some(Arc::new(ExchangePlan { methods }));
             self.site = AttentionSite::Exchange;
-            self.policy = Method::AutoExact;
-            self.options = AttentionOptions::from_policy(self.policy);
+            self = self.exact();
         } else {
             let options = self.effective_options();
             let kept_dense = self.is_step_in_active_window();
+            let ring = calls.iter().any(|call| call.partial);
             // The sample's own least length for a quantized method, where it sets one.
-            let long_enough = tokens >= options.min_tokens as usize;
+            let short = (tokens < options.min_tokens as usize)
+                .then_some("Sequence is below the quantized attention threshold");
+            let settle = |method: Method| {
+                let reason = match (method, exchange_runs(method)) {
+                    (Method::AutoExact, _) | (_, false) if !ring => return None,
+                    (Method::AutoExact, _) => return Some(method),
+                    (_, false) => "Sequence exchange requires its own attention kernel",
+                    (_, true) => match short.or(declined(method, true).map(|(_, reason)| reason)) {
+                        Some(reason) => reason,
+                        None => return Some(method),
+                    },
+                };
+                if let Some(record) = &self.replaced {
+                    record.0.lock().unwrap().insert((method.as_str(), actual, reason));
+                }
+                Some(Method::AutoExact)
+            };
             let methods = (0..blocks)
                 .map(|block| {
                     match kept_dense && block < 64 && (options.dense_blocks_mask >> block) & 1 != 0 {
@@ -366,12 +411,7 @@ impl AttentionStepContext {
                         false => self.resolve_effective_policy(),
                     }
                 })
-                .map(|method| {
-                    match long_enough && exchange_runs(method) && declined(method, true).is_none() {
-                        true => method,
-                        false => Method::AutoExact,
-                    }
-                })
+                .map(settle)
                 .collect();
             self.exchange = Some(Arc::new(ExchangePlan { methods }));
         }
@@ -384,7 +424,7 @@ impl AttentionStepContext {
 pub fn exchange_attention() -> Result<ExchangeAttention> {
     let ctx = super::current_attention_step_context();
     let Some(plan) = ctx.exchange.as_ref() else {
-        return Ok(ExchangeAttention::Exact);
+        return Ok(ExchangeAttention::Unsettled);
     };
     let block = super::current_attention_block_index();
     let method = match block.and_then(|block| plan.methods.get(block)) {
@@ -394,12 +434,13 @@ pub fn exchange_attention() -> Result<ExchangeAttention> {
         None => match plan.methods.split_first() {
             Some((first, rest)) if rest.iter().all(|method| method == first) => *first,
             Some(_) => bail!("A sequence exchange ran in block {block:?}, outside the pass's blocks"),
-            None => Method::AutoExact,
+            None => None,
         },
     };
     Ok(match method {
-        Method::CkInt8 => ExchangeAttention::CkInt8,
-        _ => ExchangeAttention::Exact,
+        Some(Method::CkInt8) => ExchangeAttention::CkInt8,
+        Some(_) => ExchangeAttention::Exact,
+        None => ExchangeAttention::Unsettled,
     })
 }
 
