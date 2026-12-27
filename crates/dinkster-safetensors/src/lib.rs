@@ -932,7 +932,13 @@ impl SafetensorsFile {
             .collect())
     }
 
-    fn grouped_int8_spec(&self, prefix: &str, group_size: usize, convrot_groupsize: usize, declared: Option<usize>) -> Result<QuantSpec> {
+    fn grouped_int8_spec(
+        &self,
+        prefix: &str,
+        group_size: usize,
+        convrot_groupsize: usize,
+        declared: Option<usize>,
+    ) -> Result<QuantSpec> {
         let weight = self.meta(&format!("{prefix}.weight"))?;
         let scales = self.meta(&format!("{prefix}.weight_s_rel"))?;
         let ([n, row], [rows, groups]) = (weight.shape.as_slice(), scales.shape.as_slice()) else {
@@ -949,12 +955,30 @@ impl SafetensorsFile {
         }
         if bits != 4 {
             let channel = self.meta(&format!("{prefix}.weight_s_channel"))?;
-            let alignment = if bits == 6 { 32 } else { 64 };
-            let bias = format!("{prefix}.bias");
-            if self.contains(&bias) && self.meta(&bias)?.shape != [*n] {
-                bail!("Expected one bias per W{bits}A8 output at {prefix}");
+            let check_bytes = |meta: &TensorMeta| -> Result<()> {
+                let expected = meta.shape.iter().copied().try_fold(meta.dtype.byte_size(), usize::checked_mul);
+                if expected != Some(meta.byte_len()) {
+                    bail!("Invalid byte length for {}", meta.name);
+                }
+                Ok(())
+            };
+            for meta in [weight, scales, channel] {
+                check_bytes(meta)?;
             }
-            if k % alignment != 0 || group_size % 16 != 0 || !convrot_groupsize.is_power_of_two()
+            if self.contains(&format!("{prefix}.weight_correction")) {
+                bail!("Unsupported W{bits}A8 correction at {prefix}");
+            }
+            let bias = format!("{prefix}.bias");
+            if self.contains(&bias) {
+                let meta = self.meta(&bias)?;
+                check_bytes(meta)?;
+                if meta.shape != [*n] || !matches!(meta.dtype, DType::F32 | DType::BF16 | DType::F16) {
+                    bail!("Expected one floating bias per W{bits}A8 output at {prefix}");
+                }
+            }
+            // The rowwise fallback rotates only 64-wide groups beyond the warp kernel limit.
+            if !matches!(convrot_groupsize, 64 | 256) || (convrot_groupsize == 256 && k > 28672)
+                || group_size % 16 != 0
                 || k % convrot_groupsize != 0 || weight.dtype != DType::I8
                 || scales.dtype != DType::F8E4M3 || channel.shape != [*n]
                 || !matches!(channel.dtype, DType::F32 | DType::BF16 | DType::F16)
@@ -964,6 +988,7 @@ impl SafetensorsFile {
             let cb = format!("{prefix}.weight_codebook");
             if bits == 3 {
                 let table = self.meta(&cb)?;
+                check_bytes(table)?;
                 if table.shape != [8] || !matches!(table.dtype, DType::F32 | DType::BF16 | DType::F16) {
                     bail!("Expected eight W3A8 codebook levels at {prefix}");
                 }
@@ -2136,6 +2161,15 @@ mod tests {
         trunc_gguf.extend_from_slice(&4u64.to_le_bytes());
         trunc_gguf.extend_from_slice(b"blk0");
         check_err("truncated.gguf", &trunc_gguf);
+
+        // The scale range fits the file but omits the last group of a 256-column W6 row.
+        let path = dir.join("short_scales.safetensors");
+        write_raw_safetensors(&path, &[], &[
+            RawSafetensorEntry { name: "x.weight", dtype: "I8", shape: &[1, 192], data: &[0; 192] },
+            RawSafetensorEntry { name: "x.weight_s_rel", dtype: "F8_E4M3", shape: &[1, 16], data: &[0; 15] },
+            RawSafetensorEntry { name: "x.weight_s_channel", dtype: "F32", shape: &[1], data: &[0; 4] },
+        ]).unwrap();
+        assert!(SafetensorsFile::open(&path).and_then(|st| st.module_quant_spec("x")).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
