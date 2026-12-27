@@ -1100,6 +1100,13 @@ impl PhysicalVmmPool {
                 if !in_elastic && (counted || !error.is::<DeviceMemoryRefused>()) {
                     self.refused.fetch_add(1, Ordering::Relaxed);
                 }
+                if std::env::var("DK_ARENA_TRACE").as_deref() == Ok("1") {
+                    eprintln!(
+                        "device memory refused on device {}: {error}\n{}",
+                        be.device_ordinal(),
+                        std::backtrace::Backtrace::force_capture()
+                    );
+                }
                 return Err(error);
             }
         }
