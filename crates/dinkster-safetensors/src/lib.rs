@@ -2845,11 +2845,15 @@ mod tests {
         cache.release(&[0..len]);
         assert!(!gives_up || cached(&mapped) == 0);
 
+        // A file is closed once its mapping is, also while its record lives on: the
+        // read-ahead of a load holds the record of every file open when it started.
         bring_in(&st);
+        let record = st.mapping_use.clone();
         drop(st);
         assert_eq!(cached(&mapped), all);
         cache.release(&[0..len]);
         assert_eq!(cached(&mapped), all, "a closed file lost pages");
+        drop(record);
         // What the test made, and nothing else: the one file left, then its directory.
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
@@ -4190,9 +4194,14 @@ mod file_cache {
             return;
         }
         // The cache keeps a page that any process has mapped, this one included. The lock
-        // is held across the calls so a file cannot be unmapped under them.
+        // is held across the calls so a file cannot be unmapped under them. A file with no
+        // mapping left is closed, also while a read-ahead still holds its record.
         let open = OPEN_MAPPINGS.lock().unwrap();
-        for mapping in open.iter().filter(|m| std::sync::Arc::ptr_eq(&m.used, used)) {
+        let mut mappings = open.iter().filter(|m| std::sync::Arc::ptr_eq(&m.used, used)).peekable();
+        if mappings.peek().is_none() {
+            return;
+        }
+        for mapping in mappings {
             for run in &runs {
                 unsafe { madvise((mapping.addr + run.start) as *mut c_void, run.len(), MADV_DONTNEED) };
             }
