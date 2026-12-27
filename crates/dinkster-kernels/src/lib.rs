@@ -10,7 +10,7 @@ use std::ffi::c_void;
 mod attention_schedule;
 pub use attention_schedule::{
     exchange_attention, exchange_ck_int8_attn_bf16, AttentionSchedule, AttentionSite,
-    ExchangeAttention, ExchangePlan,
+    ExchangeAttention, ExchangePlan, PassAttention,
 };
 
 pub mod dispatch;

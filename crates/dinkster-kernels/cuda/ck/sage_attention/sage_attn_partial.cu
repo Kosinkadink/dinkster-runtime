@@ -36,9 +36,12 @@ namespace {
 
 constexpr size_t align256(size_t x) { return (x + 255) & ~static_cast<size_t>(255); }
 
-// The same tile choice as the whole-attention launcher makes for unmasked keys, so a
-// partial call rounds as a whole call over the same keys does.
-template <int HEAD_DIM, int CTA_K, bool fuse_fp32_probabilities>
+// The tile choice of the whole-attention launcher for unmasked keys. Unlike it, every
+// length sums a row's probabilities as floats before they are rounded to UINT8 for the
+// product with the values, so the statistic is the mass of the scores the INT8 queries
+// and keys give and not a count of rounded probabilities, which loses a long tail of
+// small ones.
+template <int HEAD_DIM, int CTA_K>
 cudaError_t launch_partial(int8_t *q, int8_t *k, int8_t *v, nv_bfloat16 *o,
                            float *lse, float *q_scale, float *k_scale,
                            float *v_scale, int qo_len, int kv_len,
@@ -60,7 +63,7 @@ cudaError_t launch_partial(int8_t *q, int8_t *k, int8_t *v, nv_bfloat16 *o,
       CTA_Q, CTA_K, WARP_Q, WARP_K, HEAD_DIM, DataType::kInt8,
       QuantGranularity::kPerThread, QuantGranularity::kPerThread, float, false,
       nv_bfloat16, ComputeUnit::kCudaCore, MaskMode::kNone, true, true, false,
-      false, fuse_fp32_probabilities, uint32_t>;
+      false, false, uint32_t>;
   if (smem > 49152) {
     static int granted[16] = {0};
     int device = 0;
@@ -82,18 +85,30 @@ cudaError_t launch_partial(int8_t *q, int8_t *k, int8_t *v, nv_bfloat16 *o,
   return cudaGetLastError();
 }
 
-// One warp per (batch, query head, query row).
+// One warp per (batch, query head, row). `raw` holds the kernel's statistic for the
+// `lq` query rows of a head, in base 2 over centered keys. `lse` and `out` hold `rows`
+// rows a head: the queries and then padding, which gets a zero output and a zero
+// statistic so the sums Ring keeps for those rows stay finite.
 __global__ void natural_log_statistic_kernel(
-    float *__restrict__ lse, const nv_bfloat16 *__restrict__ q,
-    int64_t q_stride_b, int64_t q_stride_s, const nv_bfloat16 *__restrict__ k,
-    int64_t k_stride_b, int64_t k_stride_s, const int *__restrict__ anchors,
-    int lq, int hq, int hkv, int head_dim, int batch, float sm_scale) {
+    float *__restrict__ lse, const float *__restrict__ raw,
+    nv_bfloat16 *__restrict__ out, int64_t o_stride_b, int64_t o_stride_s,
+    const nv_bfloat16 *__restrict__ q, int64_t q_stride_b, int64_t q_stride_s,
+    const nv_bfloat16 *__restrict__ k, int64_t k_stride_b, int64_t k_stride_s,
+    const int *__restrict__ anchors, int lq, int rows, int hq, int hkv,
+    int head_dim, int batch, float sm_scale) {
   const int64_t warp = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
   const int lane = threadIdx.x & 31;
-  if (warp >= static_cast<int64_t>(batch) * hq * lq) return;
-  const int row = static_cast<int>(warp % lq);
-  const int head = static_cast<int>(warp / lq % hq);
-  const int b = static_cast<int>(warp / lq / hq);
+  if (warp >= static_cast<int64_t>(batch) * hq * rows) return;
+  const int row = static_cast<int>(warp % rows);
+  const int head = static_cast<int>(warp / rows % hq);
+  const int b = static_cast<int>(warp / rows / hq);
+  if (row >= lq) {
+    nv_bfloat16 *padding = out + b * o_stride_b + row * o_stride_s +
+                           static_cast<int64_t>(head) * head_dim;
+    for (int d = lane; d < head_dim; d += 32) padding[d] = __float2bfloat16(0.f);
+    if (lane == 0) lse[warp] = 0.f;
+    return;
+  }
   const int key_head = head / (hq / hkv);
   const int anchor = anchors[b * hkv + key_head];
   float shift = 0.f;
@@ -112,23 +127,25 @@ __global__ void natural_log_statistic_kernel(
   }
   if (lane == 0) {
     // 0.6931471805599453 is ln 2.
-    lse[warp] = fmaf(lse[warp], 0.6931471805599453f, shift * sm_scale);
+    const float base2 = raw[(static_cast<int64_t>(b) * hq + head) * lq + row];
+    lse[warp] = fmaf(base2, 0.6931471805599453f, shift * sm_scale);
   }
 }
 
 } // namespace
 
-// The scratch layout and its size are those of the whole-attention call
-// (ck_int8_sdpa_scratch_bytes). Strides are in elements. `lse` holds
-// batch * hq * lq floats laid out [batch][head][row].
+// The scratch is that of the whole-attention call and then one float for each query
+// row (ck_int8_partial_scratch_bytes). Strides are in elements. `q` holds `lq` rows of
+// queries. `out` and `lse` hold `rows` rows a head, `lse` laid out [batch][head][row]:
+// the queries and then rows of padding, which take no part in the quantization.
 // Returns 1 when launched, 0 for a layout this call does not run, -1 on a CUDA error.
 extern "C" int dk_ck_int8_partial_attn_bf16(
     const void *q, int64_t q_stride_b, int64_t q_stride_s, const void *k,
     int64_t k_stride_b, int64_t k_stride_s, const void *v, int64_t v_stride_b,
     int64_t v_stride_s, void *out, int64_t o_stride_b, int64_t o_stride_s,
-    float *lse, uint8_t *scratch, int batch, int lq, int lk, int hq, int hkv,
-    int head_dim, void *stream_ptr) {
-  if (batch <= 0 || lq <= 0 || lk <= 0 || hkv <= 0 || hq % hkv != 0 || !lse ||
+    float *lse, uint8_t *scratch, int batch, int lq, int rows, int lk, int hq,
+    int hkv, int head_dim, void *stream_ptr) {
+  if (batch <= 0 || lq <= 0 || rows < lq || lk <= 0 || hkv <= 0 || hq % hkv != 0 || !lse ||
       !scratch || (head_dim != 64 && head_dim != 128 && head_dim != 256)) {
     return 0;
   }
@@ -145,13 +162,14 @@ extern "C" int dk_ck_int8_partial_attn_bf16(
   const size_t off_ks = align256(off_qs + b * hq * ((lq + 127) / 128) * q_scales_per_block * 4);
   const size_t off_vs = align256(off_ks + b * hkv * ((lk + cta_k - 1) / cta_k) * 4 * 4);
   const size_t off_anchor = align256(off_vs + b * hkv * d * 4);
+  const size_t off_raw = align256(off_anchor + b * hkv * 4);
 
   // The kernel indexes inside a head, and from one batch or head to the next, in 32 bits.
   const int64_t q_head = static_cast<int64_t>(lq) * head_dim;
   const int64_t k_head = static_cast<int64_t>(lk) * head_dim;
   const int64_t v_head = static_cast<int64_t>(head_dim) * padded_lk;
   if (q_head > INT_MAX || k_head > INT_MAX || v_head > INT_MAX ||
-      static_cast<int64_t>(lq) * o_stride_s > INT_MAX ||
+      static_cast<int64_t>(rows) * o_stride_s > INT_MAX ||
       (batch - 1) * std::max({hq * q_head, hkv * k_head, hkv * v_head, o_stride_b}) > UINT32_MAX ||
       (hq - 1) * q_head > UINT32_MAX || (hkv - 1) * std::max(k_head, v_head) > UINT32_MAX) {
     return 0;
@@ -164,6 +182,7 @@ extern "C" int dk_ck_int8_partial_attn_bf16(
   auto *k_scale = reinterpret_cast<float *>(scratch + off_ks);
   auto *v_scale = reinterpret_cast<float *>(scratch + off_vs);
   auto *anchors = reinterpret_cast<int *>(scratch + off_anchor);
+  auto *raw = reinterpret_cast<float *>(scratch + off_raw);
   const float sm_scale = 1.0f / sqrtf(static_cast<float>(head_dim));
 
   try {
@@ -179,9 +198,9 @@ extern "C" int dk_ck_int8_partial_attn_bf16(
   }
 
   cudaError_t error = cudaSuccess;
-#define PARTIAL(HD, CK, FUSE)                                                  \
-  error = launch_partial<HD, CK, FUSE>(                                        \
-      q_int8, k_int8, v_int8, static_cast<nv_bfloat16 *>(out), lse, q_scale,   \
+#define PARTIAL(HD, CK)                                                        \
+  error = launch_partial<HD, CK>(                                              \
+      q_int8, k_int8, v_int8, static_cast<nv_bfloat16 *>(out), raw, q_scale,   \
       k_scale, v_scale, lq, lk, hq, hq / hkv,                                  \
       static_cast<uint32_t>(hq * q_head), head_dim,                            \
       static_cast<uint32_t>(q_head), static_cast<uint32_t>(hkv * k_head),      \
@@ -191,19 +210,13 @@ extern "C" int dk_ck_int8_partial_attn_bf16(
       static_cast<int>(o_stride_s), static_cast<uint32_t>(head_dim), sm_scale, \
       batch, stream)
 #define PARTIAL_FOR(HD)                                                        \
-  if (cta_k == 64 && lk <= 512) {                                              \
-    PARTIAL(HD, 64, false);                                                    \
-  } else if (cta_k == 64) {                                                    \
-    PARTIAL(HD, 64, true);                                                     \
+  if (cta_k == 64) {                                                           \
+    PARTIAL(HD, 64);                                                           \
   } else {                                                                     \
-    PARTIAL(HD, 128, true);                                                    \
+    PARTIAL(HD, 128);                                                          \
   }
   if (head_dim == 64) {
-    if (lk <= 512) {
-      PARTIAL(64, 64, false);
-    } else {
-      PARTIAL(64, 64, true);
-    }
+    PARTIAL(64, 64);
   } else if (head_dim == 128) {
     PARTIAL_FOR(128)
   } else {
@@ -213,10 +226,11 @@ extern "C" int dk_ck_int8_partial_attn_bf16(
 #undef PARTIAL
   if (error != cudaSuccess) return -1;
 
-  const int64_t rows = static_cast<int64_t>(batch) * hq * lq;
-  natural_log_statistic_kernel<<<static_cast<unsigned>((rows + 3) / 4), 128, 0, stream>>>(
-      lse, static_cast<const nv_bfloat16 *>(q), q_stride_b, q_stride_s,
+  const int64_t warps = static_cast<int64_t>(batch) * hq * rows;
+  natural_log_statistic_kernel<<<static_cast<unsigned>((warps + 3) / 4), 128, 0, stream>>>(
+      lse, raw, static_cast<nv_bfloat16 *>(out), o_stride_b, o_stride_s,
+      static_cast<const nv_bfloat16 *>(q), q_stride_b, q_stride_s,
       static_cast<const nv_bfloat16 *>(k), k_stride_b, k_stride_s, anchors, lq,
-      hq, hkv, head_dim, batch, sm_scale);
+      rows, hq, hkv, head_dim, batch, sm_scale);
   return cudaGetLastError() == cudaSuccess ? 1 : -1;
 }
