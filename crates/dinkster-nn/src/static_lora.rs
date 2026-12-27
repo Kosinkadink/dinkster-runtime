@@ -91,6 +91,13 @@ impl StaticLoraLayerSite {
     }
 }
 
+pub(crate) fn factor_offsets(cursor: &mut usize, input: usize, output: usize, rank: usize) -> (usize, usize) {
+    let b = *cursor;
+    let at = (b + output * rank * 2).next_multiple_of(256);
+    *cursor = (at + input * rank * 2).next_multiple_of(256);
+    (b, at)
+}
+
 /// Converts `pair.lora_a` (`[rank, k]`) into row-major `a_t_bf16` (`[k, rank]`, `down^T` in BF16
 /// without folding `alpha / rank`) and `pair.lora_b` (`[n, rank]`) into row-major `b_bf16`
 /// (`[n, rank]`, `up` in BF16).
@@ -709,7 +716,6 @@ impl StaticLoraArenaController {
         // is caught when the factors are read again.
         let source = LoraSource::capture(hooks)?;
         let (sources, opened_files) = open_lora_sources(hooks)?;
-        let align = |v: usize| (v + 255) & !255;
 
         let mut total_bytes = 0usize;
         let mut active_sites_by_block: Vec<Vec<ActiveOnArrivalSite>> =
@@ -734,12 +740,7 @@ impl StaticLoraArenaController {
                         if scale == 0.0 {
                             continue;
                         }
-                        let b_len = n * pair.rank * 2;
-                        let at_len = k * pair.rank * 2;
-                        let b_off = total_bytes;
-                        total_bytes = align(b_off + b_len);
-                        let at_off = total_bytes;
-                        total_bytes = align(at_off + at_len);
+                        let (b_off, at_off) = factor_offsets(&mut total_bytes, k, n, pair.rank);
                         factors.push(FactorSlice {
                             hook,
                             rank: pair.rank,

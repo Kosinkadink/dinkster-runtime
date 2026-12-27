@@ -409,6 +409,47 @@ pub struct CompiledBypassSite {
     pub adapter_mask: u64,      // bitmask of adapter indices present on this site
 }
 
+fn bypass_offsets(start: usize, input: usize, output: usize, rank: usize) -> (usize, usize, usize) {
+    let b = (start + rank * input * 2).next_multiple_of(256);
+    let ids = (b + output * rank * 2).next_multiple_of(256);
+    (b, ids, ids + rank * size_of::<i32>())
+}
+
+fn hook_capacity(bytes: usize) -> usize {
+    bytes + 4096
+}
+
+/// One on-arrival buffer and one paged hook blob per independently loaded set of sites.
+#[derive(Default)]
+pub struct AdapterFactorLayout {
+    merged: usize,
+    bypass: usize,
+}
+
+impl AdapterFactorLayout {
+    pub fn add_site(&mut self, input: usize, output: usize, ranks: &[usize], merge: bool) {
+        if merge {
+            for &rank in ranks {
+                crate::static_lora::factor_offsets(&mut self.merged, input, output, rank);
+            }
+        } else {
+            let (_, _, end) = bypass_offsets(self.bypass, input, output, ranks.iter().sum());
+            self.bypass = end.next_multiple_of(256);
+        }
+    }
+
+    pub fn mapped_bytes(&self) -> usize {
+        let mut bytes = 0;
+        if self.merged != 0 {
+            bytes += PinnedHostBuffer::huge_unpinned_bytes(self.merged);
+        }
+        if self.bypass != 0 {
+            bytes += PinnedHostBuffer::huge_unpinned_bytes(hook_capacity(self.bypass));
+        }
+        bytes
+    }
+}
+
 const SCALES_RING_SLOTS: usize = 256;
 
 /// Rows of a site's input one pair of adapter products is run on. A model runs a site on
@@ -585,12 +626,7 @@ impl AdapterHookRuntime {
 
             let slice_start = cursor;
             let a_cat_off = slice_start;
-            let a_bytes = rank_sum * in_f * 2;
-            let b_cat_off = (a_cat_off + a_bytes).next_multiple_of(256);
-            let b_bytes = total_out * rank_sum * 2;
-            let adapter_ids_off = (b_cat_off + b_bytes).next_multiple_of(256);
-            let ids_bytes = rank_sum * 4;
-            let op_end = adapter_ids_off + ids_bytes;
+            let (b_cat_off, adapter_ids_off, op_end) = bypass_offsets(slice_start, in_f, total_out, rank_sum);
             let slice_end = op_end.next_multiple_of(256);
             cursor = slice_end;
 
@@ -714,8 +750,9 @@ impl AdapterHookRuntime {
             }
             Ok(())
         };
+        let capacity = [hook_capacity(total_blob_bytes)];
         let parked = if paged {
-            BlockStreamer::build_parked_with_caps(backend, &[total_blob_bytes + 4096], &pack)
+            BlockStreamer::build_parked_with_caps(backend, &capacity, &pack)
                 .context("Failed to load the adapter hook weights")?
         } else {
             None
@@ -726,7 +763,7 @@ impl AdapterHookRuntime {
             None => {
                 let (_, weights) = BlockStreamer::build_streaming_with_caps(
                     backend,
-                    &[total_blob_bytes + 4096],
+                    &capacity,
                     0,
                     &pack,
                     |_| {

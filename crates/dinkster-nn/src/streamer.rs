@@ -5376,7 +5376,7 @@ mod tests {
 
     #[test]
     fn a_mixed_adapter_bypasses_only_the_site_not_merged_on_arrival() -> Result<()> {
-        use crate::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
+        use crate::adapter_hooks::{AdapterFactorLayout, AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
         use crate::static_lora::StaticLoraStorageMode;
 
         let _device = dinkster_hal::device_test_guard();
@@ -5407,7 +5407,28 @@ mod tests {
         assert!(!bypass.has_active_site_idx(0));
         assert!(bypass.has_active_site_idx(1));
         check_four_blocks(&mut model, [4., 2., 3., 4.])?;
+        let mut layout = AdapterFactorLayout::default();
+        assert_eq!(layout.mapped_bytes(), 0);
+        layout.add_site(1024, 1024, &[1], true);
+        let merged = model.factor_owner().unwrap().held_host_bytes();
+        assert_eq!(layout.mapped_bytes(), merged);
+        layout.add_site(1024, 1024, &[1], false);
+        assert_eq!(layout.mapped_bytes(), merged + bypass.factor_owner().unwrap().held_host_bytes());
         drop(bypass);
+        // At rank 511 the matrices alone fit in 2 MiB, but IDs and the blob allowance do not.
+        let second = dir.join("second.safetensors");
+        for rank in [509, 510] {
+            let data = vec![1.; rank * 1024];
+            dinkster_safetensors::write_f32_safetensors(&second, &[
+                ("b.lora_A.weight", &[rank, 1024], &data),
+                ("b.lora_B.weight", &[1024, rank], &data),
+            ])?;
+            let hooks = vec![AdapterHookSpec::new_bypass(&adapter, 1.), AdapterHookSpec::new_bypass(&second, 1.)];
+            let runtime = AdapterHookRuntime::compile_paged(&be, hooks, &targets[1..])?.unwrap();
+            let mut paged = AdapterFactorLayout::default();
+            paged.add_site(1024, 1024, &[1, rank], false);
+            assert_eq!(paged.mapped_bytes(), runtime.factor_owner().unwrap().held_host_bytes());
+        }
         drop(model);
         std::fs::remove_dir_all(dir)?;
         Ok(())
