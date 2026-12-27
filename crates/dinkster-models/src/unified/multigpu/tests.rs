@@ -158,13 +158,13 @@ fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
         ("single", 1, "GPU 1 has no usable direct link to the GPUs before it; each step needs one prediction".into())
     );
 
-    // A required Ring needs no link: every device with room takes part, and the ones
-    // without a link are reached through host memory, which the reason says. A
-    // preference for Ring, above, and a head split still need the link.
+    // A required Ring needs no link: every device with room takes part, and they all
+    // exchange through host memory, which the reason says. A preference for Ring,
+    // above, and a head split still need the link.
     let hosted = |place| {
         format!(
-            "GPU {place} has no usable direct link to the GPUs before it, so Ring passes keys \
-             and values through host memory"
+            "GPU {place} has no usable direct link to the GPUs before it, so every GPU of \
+             Ring passes keys and values through host memory"
         )
     };
     assert_eq!(chosen(&request("require:ring", H3_HEADS, 2.0), 4, unlinked), ("ring", 4, hosted(1)));

@@ -256,8 +256,8 @@ pub struct RankSelection {
     /// Why fewer devices run than were offered.
     pub limit: Option<RankReason>,
     /// The first device of a Ring split, by its place in the offer, that has no direct
-    /// link to those before it: the split passes keys and values from one device to the
-    /// next through host memory.
+    /// link to those before it. Every device of the split then passes its keys and
+    /// values to the next through host memory, also where two of them have a link.
     pub through_host: Option<usize>,
 }
 
@@ -289,8 +289,8 @@ impl RankSelection {
             self.declined.iter().chain(&limit).map(|r| r.naming(&name).to_string()).collect();
         if let Some(place) = self.through_host {
             parts.push(format!(
-                "GPU {} has no usable direct link to the GPUs before it, so Ring passes keys \
-                 and values through host memory",
+                "GPU {} has no usable direct link to the GPUs before it, so every GPU of Ring \
+                 passes keys and values through host memory",
                 name(place)
             ));
         }
@@ -1468,16 +1468,16 @@ impl UniversalMultiGpuEngine {
             ));
             drop(noting);
             let replaced = replaced.map(|replaced| replaced.replaced()).unwrap_or_default();
-            if output.is_ok() && !replaced.is_empty() {
-                let said = std::iter::once(reason.clone()).filter(|reason| !reason.is_empty());
-                let reasons: Vec<String> = said.chain(replaced).collect();
-                dispatch(stages, selection.split(plan.is_some()), reasons.join("; "))?;
-            }
             if !controls.is_empty() {
                 for model in models {
                     model.backend().bind_thread();
                     model.clear_control_slots();
                 }
+            }
+            if output.is_ok() && !replaced.is_empty() {
+                let said = std::iter::once(reason.clone()).filter(|reason| !reason.is_empty());
+                let reasons: Vec<String> = said.chain(replaced).collect();
+                dispatch(stages, selection.split(plan.is_some()), reasons.join("; "))?;
             }
             let ordinals = backends[..stages].iter().map(|backend| backend.device_ordinal());
             let ranges = cut.map(|bounds| (key, BlockRanges { ordinals: ordinals.collect(), bounds }));
