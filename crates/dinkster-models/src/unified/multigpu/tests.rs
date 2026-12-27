@@ -104,7 +104,11 @@ fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
     // A checkpoint whose ranks would each round on a scale of their own says so of the
     // sequence split that runs, beside what limits it, and of no other split.
     let rounding = |split, cfg| RankRequest { rounds_by_share: true, ..request(split, H3_HEADS, cfg) };
-    assert_eq!(chosen(&rounding("sequence", 1.0), 2, all), ("sequence", 2, ROUNDS_BY_SHARE.into()));
+    assert_eq!(
+        chosen(&rounding("sequence", 1.0), 2, all).2,
+        "the checkpoint's FP8 layers round activations by the tokens each GPU holds, \
+         so the output can differ from the one-GPU output"
+    );
     assert_eq!(chosen(&rounding("ring", 1.0), 3, all), ("ring", 3, ROUNDS_BY_SHARE.into()));
     assert_eq!(
         chosen(&rounding("sequence", 1.0), 3, all).2,

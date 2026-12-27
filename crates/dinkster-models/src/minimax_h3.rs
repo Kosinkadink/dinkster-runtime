@@ -3034,14 +3034,17 @@ impl MiniMaxH3Model {
     }
 
     /// The host layout of the checkpoint at `path` run with `adapters`, with nothing on a
-    /// device, and the timestep rows a call that samples `schedule` computes.
+    /// device, and the timestep rows a call that samples `schedule` computes. With it,
+    /// from the same opening, whether the ranks of a sequence split round by the rows
+    /// each holds (`dinkster_nn::rounds_activations_by_call`).
     pub fn host_demand(
         path: &Path,
         adapters: &[PathBuf],
         schedule: Option<SampleSchedule>,
-    ) -> Result<HostDemand> {
+    ) -> Result<(HostDemand, bool)> {
         use crate::host_layout::mapped_blocks;
         let st = SafetensorsFile::open(path)?;
+        let by_share = dinkster_nn::rounds_activations_by_call(&st)?;
         let mut caps = block_capacities(&st)?;
         let streamed = mapped_blocks(&caps);
         let largest = mapped_blocks(&[*caps.iter().max().context("Empty denoiser")?]);
@@ -3059,7 +3062,7 @@ impl MiniMaxH3Model {
         }
         if st.contains("adaln_t_table") {
             demand.total += CurveWeights::host_bytes(&st)?;
-            return Ok(demand);
+            return Ok((demand, by_share));
         }
         // Without a curve the model computes a row for each timestep of the schedule,
         // reading its projections once for the rows the store lacks.
@@ -3078,7 +3081,7 @@ impl MiniMaxH3Model {
             row_bytes: ADALN_ROW_LEN * size_of::<f32>(),
             staging: (mapped_blocks(&projections), mapped_blocks(&[largest])),
         });
-        Ok(demand)
+        Ok((demand, by_share))
     }
 
     pub(crate) fn active_timesteps(sigmas: &[f32], substeps: &[f32]) -> Vec<f32> {

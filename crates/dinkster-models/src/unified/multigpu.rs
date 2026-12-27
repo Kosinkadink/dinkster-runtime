@@ -247,14 +247,16 @@ pub struct RankSelection {
     pub declined: Option<RankReason>,
     /// Why fewer devices run than were offered.
     pub limit: Option<RankReason>,
-    /// The sequence split that runs is not the one-device sample: its ranks round by
-    /// the rows each holds.
+    /// The sequence split that runs is not held to the one-device sample: its ranks
+    /// round by the rows each holds.
     pub rounds_by_share: bool,
 }
 
 /// What a sample reports of a sequence split whose ranks round by the rows each holds.
-pub const ROUNDS_BY_SHARE: &str =
-    "each GPU rounds FP8 activations by the tokens it holds, so the output is not the one-GPU output";
+/// A device that multiplies FP8 layers at full precision does not, so the output is said
+/// to be able to differ, as it does wherever a rank multiplies them as FP8.
+pub const ROUNDS_BY_SHARE: &str = "the checkpoint's FP8 layers round activations by the tokens \
+    each GPU holds, so the output can differ from the one-GPU output";
 
 impl RankSelection {
     pub fn ranks(&self) -> usize {
