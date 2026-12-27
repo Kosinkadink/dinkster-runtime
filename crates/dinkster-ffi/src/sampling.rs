@@ -553,10 +553,24 @@ pub(crate) unsafe fn granted_ranks(ranks: *const usize, count: usize) -> Result<
     Ok(std::slice::from_raw_parts(ranks, count).to_vec())
 }
 
+unsafe fn av_schedule(steps: usize, sampler: SamplerKind, explicit: Option<(*const f32, usize)>) -> Result<Vec<f32>> {
+    let Some((ptr, count)) = explicit else {
+        return simple_sample_schedule(steps, sampler);
+    };
+    ensure!(sampler == SamplerKind::Euler, "Explicit MiniMax sigmas require Euler");
+    ensure!((1..=1000).contains(&steps) && count == steps + 1 && !ptr.is_null(),
+        "Expected one more MiniMax sigma than steps");
+    let values = std::slice::from_raw_parts(ptr, count);
+    ensure!(values[0] == 1.0 && values[steps] == 0.0 && values.windows(2).all(|pair| pair[0] > pair[1]),
+        "MiniMax sigmas must strictly decrease from 1 to 0");
+    Ok(values.to_vec())
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn sample_conditioned_av(
     handle: *mut DkDiffusionHandle,
     granted: Result<Vec<usize>>,
+    explicit: Option<(*const f32, usize)>,
     seed: u64,
     steps: usize,
     cfg: f32,
@@ -626,7 +640,7 @@ unsafe fn sample_conditioned_av(
             guider.attention_policy =
                 dinkster_nn::AttentionPrecisionPolicy::from_name(cstr_to_str(attention)?)?;
         }
-        let sigmas = simple_sample_schedule(steps, guider.sampler)?;
+        let sigmas = av_schedule(steps, guider.sampler, explicit)?;
         let video_shape = [1, 24, frames, height, width];
         let audio_shape = [1, 32, 2, audio_frames];
         for (shape, ptr, len) in [
@@ -1165,6 +1179,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
     sample_conditioned_av(
         handle,
         granted_ranks(ranks, rank_count),
+        None,
         seed,
         steps,
         cfg,
@@ -1192,6 +1207,53 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
         audio_len,
         cancelled,
         progress,
+        |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
+    )
+}
+
+/// Like v11, with an explicit full Euler schedule. `sigmas` must point to
+/// `sigma_count` readable floats that remain valid until the call returns.
+#[no_mangle]
+pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v12(
+    handle: *mut DkDiffusionHandle,
+    ranks: *const usize,
+    rank_count: usize,
+    seed: u64,
+    steps: usize,
+    cfg: f32,
+    sampler: *const c_char,
+    attention: *const c_char,
+    strategy: *const c_char,
+    windows: *const c_char,
+    positive: &DkH3Prompt,
+    negative: *const DkH3Prompt,
+    guides: *const DkFrameGuide,
+    guide_count: usize,
+    controls: *const DkH3Control,
+    control_count: usize,
+    video_prefix: *const f32,
+    video_prefix_len: usize,
+    audio_prefix: *const f32,
+    audio_prefix_len: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+    audio_frames: usize,
+    video: *mut f32,
+    video_len: usize,
+    audio: *mut f32,
+    audio_len: usize,
+    cancelled: Option<extern "C" fn() -> bool>,
+    progress: Option<extern "C" fn(usize, usize) -> bool>,
+    dispatch: Option<DkDispatch>,
+    sigmas: *const f32,
+    sigma_count: usize,
+) -> i32 {
+    sample_conditioned_av(
+        handle, granted_ranks(ranks, rank_count), Some((sigmas, sigma_count)), seed, steps,
+        cfg, sampler, attention, strategy, windows, positive, negative, guides, guide_count,
+        controls, control_count, video_prefix, video_prefix_len, audio_prefix, audio_prefix_len,
+        frames, height, width, audio_frames, video, video_len, audio, audio_len, cancelled, progress,
         |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
     )
 }
@@ -1234,6 +1296,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
     sample_conditioned_av(
         handle,
         Ok((0..granted).collect()),
+        None,
         seed,
         steps,
         cfg,
@@ -1275,6 +1338,23 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn explicit_euler_preserves_full_steps_only() {
+        let schedule = |values: &[f32]| unsafe {
+            av_schedule(2, SamplerKind::Euler, Some((values.as_ptr(), values.len())))
+        };
+        let full = [1.0, 0.71, 0.0];
+        assert_eq!(schedule(&full).unwrap(), full);
+        for invalid in [[0.9, 0.7, 0.0], [1.0, 0.7, 0.1], [1.0, 1.0, 0.0], [1.0, f32::NAN, 0.0]] {
+            assert!(schedule(&invalid).is_err());
+        }
+        assert!(schedule(&[1.0, 0.0]).is_err());
+        unsafe {
+            assert!(av_schedule(2, SamplerKind::Heun, Some((full.as_ptr(), 3))).is_err());
+            assert_eq!(av_schedule(2, SamplerKind::Heun, None).unwrap(), simple_sample_schedule(2, SamplerKind::Heun).unwrap());
+        }
+    }
 
     /// The count `dk_h3_sampling_ranks_v2` returns for a 33-frame clip.
     fn h3_ranks(available: usize, steps: usize, cfg: f32, strategy: &str, controlled: bool, windows: &str) -> usize {

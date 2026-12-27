@@ -869,6 +869,10 @@ def _get_ffi() -> ctypes.CDLL:
         floats, ctypes.c_size_t, floats, ctypes.c_size_t, _CANCEL_PROBE, _STEP_PROGRESS, _DISPATCH,
     ]
     lib.dk_sample_conditioned_av_f32_with_events_v11.restype = ctypes.c_int32
+    lib.dk_sample_conditioned_av_f32_with_events_v12.argtypes = [
+        *lib.dk_sample_conditioned_av_f32_with_events_v11.argtypes, floats, ctypes.c_size_t,
+    ]
+    lib.dk_sample_conditioned_av_f32_with_events_v12.restype = ctypes.c_int32
     lib.dk_mgpu_flux_forward_f32.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -5860,6 +5864,7 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         self, positive: memoryview, negative: memoryview | None, *,
         frames: int, height: int, width: int, audio_frames: int,
         seed: int, steps: int, cfg: float, sampler: str,
+        sigmas: Sequence[float] | None = None,
         granted_devices: int | None = None,
         backends: Sequence[DinksterBackend] | None = None,
         attention: str | None = None,
@@ -5877,7 +5882,9 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         dispatch: Callable[[RankPlan], None] | None = None,
         grant: ManagedGrant | None = None,
     ) -> tuple[memoryview, memoryview]:
-        """Return owned float32 video and audio buffers using the simple schedule.
+        """Return owned float32 video and audio buffers. The default schedule is simple.
+
+        Euler also accepts `steps + 1` explicit sigmas strictly decreasing from 1 to 0.
 
         The sample may run on the ranks loaded on `backends`, the first of them as its
         rank zero, or else on the first `granted_devices` ranks. The runtime chooses the
@@ -5886,6 +5893,13 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         """
         if min(frames, height, width, audio_frames) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")
+        entry = "dk_sample_conditioned_av_f32_with_events_v11"
+        schedule: tuple[Any, ...] = ()
+        if sigmas is not None:
+            if not 1 <= steps <= 1000 or len(sigmas) != steps + 1:
+                raise ValueError("Expected one more MiniMax sigma than steps (1 to 1000)")
+            entry = "dk_sample_conditioned_av_f32_with_events_v12"
+            schedule = ((ctypes.c_float * len(sigmas))(*sigmas), len(sigmas))
 
         def prompt(view: memoryview, tags: bytes, images: tuple[memoryview, ...],
                    clips: tuple[memoryview, ...], prune_ratio: float) -> _H3Prompt:
@@ -5957,19 +5971,19 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         with self._lock:
             ranks = self._granted_ranks(granted_devices, backends)
             _bind(self._lib, "diffusion", grant, self._handle)
-            rc = self._lib.dk_sample_conditioned_av_f32_with_events_v11(
+            rc = getattr(self._lib, entry)(
                 self._handle, ranks, len(ranks),
                 seed, steps, cfg, sampler.encode(), attention.encode() if attention else None,
                 strategy.encode(), json.dumps(windows or {}).encode(),
                 pos, neg, guides, len(guides), slots, len(slots), vp, len(vp) if vp is not None else 0,
                 ap, len(ap) if ap is not None else 0, frames, height, width, audio_frames,
                 video, len(video), audio, len(audio),
-                events.cancelled, events.progress, events.dispatch,
+                events.cancelled, events.progress, events.dispatch, *schedule,
             )
             if events.error is not None:
                 raise events.error
             if rc != 0:
-                _raise_last_err(self._lib, "dk_sample_conditioned_av_f32_with_events_v11")
+                _raise_last_err(self._lib, entry)
         return (
             memoryview(video).cast("B").cast("f", (1, 24, frames, height, width)),
             memoryview(audio).cast("B").cast("f", (1, 32, 2, audio_frames)),
