@@ -1049,6 +1049,10 @@ pub struct Usp2dConfig {
     pub ulysses_degree: usize,
     pub ring_degree: usize,
     pub p2p_fp8: bool,
+    /// Ring among ranks without peer access: each rank keeps the keys and values it
+    /// attends over on its own device and passes them on through host memory. Set by
+    /// `for_clique`.
+    pub through_host: bool,
 }
 
 impl Usp2dConfig {
@@ -1063,7 +1067,18 @@ impl Usp2dConfig {
             ulysses_degree,
             ring_degree,
             p2p_fp8,
+            through_host: false,
         })
+    }
+
+    /// The configuration for ranks that exchange through `clique`. Ring alone needs
+    /// nothing of a link but that one rank's keys and values reach the next, so without
+    /// peer access it moves them through host memory. A head split writes from a kernel
+    /// into every peer's memory and keeps the group's own buffers.
+    pub fn for_clique(mut self, clique: &MultiGpuCommClique) -> Self {
+        self.through_host =
+            self.ring_degree > 1 && self.ulysses_degree == 1 && !clique.has_direct_p2p();
+        self
     }
 
     #[inline]
@@ -1171,6 +1186,10 @@ pub struct Usp2dScratchLayout {
     pub off_acc_o_f32: usize,
     pub off_acc_lse_f32: usize,
     pub off_u_attn_bf16: usize,
+    /// Where a rank of `Usp2dConfig::through_host` keeps the keys and values it attends
+    /// over: four slots of `kv_slot_bytes`.
+    pub off_kv_local: usize,
+    pub kv_slot_bytes: usize,
     pub total_bytes: usize,
 }
 
@@ -1197,6 +1216,8 @@ impl Usp2dScratchLayout {
                 off_acc_o_f32: 0,
                 off_acc_lse_f32: 0,
                 off_u_attn_bf16: off_step_o_bf16,
+                off_kv_local: 0,
+                kv_slot_bytes: 0,
                 total_bytes: align256(elems * 2),
             };
         }
@@ -1204,13 +1225,18 @@ impl Usp2dScratchLayout {
         let off_acc_o_f32 = align256(off_step_lse_f32 + vecs * 4);
         let off_acc_lse_f32 = align256(off_acc_o_f32 + elems * 4);
         let off_u_attn_bf16 = align256(off_acc_lse_f32 + vecs * 4);
-        let total_bytes = align256(off_u_attn_bf16 + elems * 2) - align256(base_offset);
+        let off_kv_local = align256(off_u_attn_bf16 + elems * 2);
+        // Key heads never outnumber query heads.
+        let kv_slot_bytes = if cfg.through_host { align256(elems * 2) } else { 0 };
+        let total_bytes = off_kv_local + 4 * kv_slot_bytes - align256(base_offset);
         Self {
             off_step_o_bf16,
             off_step_lse_f32,
             off_acc_o_f32,
             off_acc_lse_f32,
             off_u_attn_bf16,
+            off_kv_local,
+            kv_slot_bytes,
             total_bytes,
         }
     }
@@ -1232,6 +1258,8 @@ pub struct Usp2dAttentionContext<'a> {
     pub acc_o_f32: *mut f32,
     pub acc_lse_f32: *mut f32,
     pub u_attn_bf16: *mut c_void,
+    /// The first of the four slots of `Usp2dScratchLayout::off_kv_local`.
+    kv_local: Option<(*mut u8, usize)>,
     ring_events: Option<(GpuEvent, GpuEvent)>,
     /// The tokens at the start of each rank's share that are of the first of two
     /// streams, when keys are handed over in the order of the streams.
@@ -1256,6 +1284,15 @@ impl<'a> Usp2dAttentionContext<'a> {
             );
         }
         let slot_cap_bytes = (clique.large_cap_bytes() / cfg.peer_slots()) & !255;
+        if cfg != cfg.for_clique(clique) {
+            bail!(
+                "A sequence exchange was configured for another group of ranks than the one it \
+                 runs in (Usp2dConfig::for_clique)"
+            );
+        }
+        if cfg.through_host && layout.kv_slot_bytes == 0 {
+            bail!("Ring through host memory was given scratch planned without its key and value slots");
+        }
         let ring_events = if cfg.ring_degree > 1 {
             Some((
                 GpuEvent::new_on(lane_backend)?,
@@ -1277,6 +1314,9 @@ impl<'a> Usp2dAttentionContext<'a> {
                 acc_o_f32: ws_base.add(layout.off_acc_o_f32) as *mut f32,
                 acc_lse_f32: ws_base.add(layout.off_acc_lse_f32) as *mut f32,
                 u_attn_bf16: ws_base.add(layout.off_u_attn_bf16) as *mut c_void,
+                kv_local: cfg
+                    .through_host
+                    .then(|| (ws_base.add(layout.off_kv_local), layout.kv_slot_bytes)),
                 ring_events,
                 prefixes: None,
             })
@@ -1320,6 +1360,17 @@ impl<'a> Usp2dAttentionContext<'a> {
         unsafe {
             (self.clique.large_rank_ptr(peer_rank) as *mut u8).add(region_idx * self.slot_cap_bytes)
                 as *mut c_void
+        }
+    }
+
+    /// Where this rank reads the keys or values of slot region `region_idx` (1 to 4)
+    /// from: its region of the group's buffers, or its own device memory when the ranks
+    /// pass them through host memory, where that region is only where they arrive.
+    #[inline]
+    fn kv(&self, region_idx: usize) -> *mut c_void {
+        match self.kv_local {
+            Some((slots, bytes)) => unsafe { slots.add((region_idx - 1) * bytes).cast() },
+            None => self.peer_region(self.rank, region_idx),
         }
     }
 }
@@ -1538,7 +1589,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             k,
             k_stride_b as i64,
             k_stride_s as i64,
-            uc.peer_region(uc.rank, 1),
+            uc.kv(1),
             (s_ring * dkv_local) as i64,
             dkv_local as i64,
             b as i32,
@@ -1550,7 +1601,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             v,
             v_stride_b as i64,
             v_stride_s as i64,
-            uc.peer_region(uc.rank, 2),
+            uc.kv(2),
             (s_ring * dkv_local) as i64,
             dkv_local as i32 as i64,
             b as i32,
@@ -1656,7 +1707,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         uc.clique,
                         uc.peer_region(next_ring_peer, nxt_k_reg),
                         dst_peer_be,
-                        uc.peer_region(uc.rank, cur_k_reg),
+                        uc.kv(cur_k_reg),
                         uc.lane_backend,
                         kv_bf16_bytes,
                         dma_stream,
@@ -1666,7 +1717,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         uc.clique,
                         uc.peer_region(next_ring_peer, nxt_v_reg),
                         dst_peer_be,
-                        uc.peer_region(uc.rank, cur_v_reg),
+                        uc.kv(cur_v_reg),
                         uc.lane_backend,
                         kv_bf16_bytes,
                         dma_stream,
@@ -1692,7 +1743,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         (uc.peer_region(next_ring_peer, 7) as *mut u8).add(half_aux) as *mut c_void;
 
                     dk_p2p_pack_bf16_to_fp8_checked(
-                        uc.peer_region(uc.rank, cur_k_reg),
+                        uc.kv(cur_k_reg),
                         s_ring * dkv_local,
                         dkv_local,
                         send_k_fp8,
@@ -1703,7 +1754,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         stream,
                     );
                     dk_p2p_pack_bf16_to_fp8_checked(
-                        uc.peer_region(uc.rank, cur_v_reg),
+                        uc.kv(cur_v_reg),
                         s_ring * dkv_local,
                         dkv_local,
                         send_v_fp8,
@@ -1743,8 +1794,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             let src_r = (ring_idx + r_deg - step) % r_deg;
             let skv_valid = uc.s_global.saturating_sub(src_r * s_ring).min(s_ring);
             if skv_valid > 0 {
-                let (keys, values) =
-                    (uc.peer_region(uc.rank, cur_k_reg), uc.peer_region(uc.rank, cur_v_reg));
+                let (keys, values) = (uc.kv(cur_k_reg), uc.kv(cur_v_reg));
                 match kernel {
                     ExchangeAttention::CkInt8 => exchange_ck_int8_attn_bf16(
                         q_ring_ptr,
@@ -1827,6 +1877,22 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                     world_size as i32,
                     stream,
                 );
+                if uc.kv_local.is_some() && !uc.cfg.p2p_fp8 {
+                    // What the rank before sent has arrived in host memory: bring it
+                    // onto this device before the next step attends over it.
+                    for region in [nxt_k_reg, nxt_v_reg] {
+                        p2p_copy_stream_to_peer(
+                            uc.clique,
+                            uc.kv(region),
+                            uc.lane_backend,
+                            uc.peer_region(uc.rank, region),
+                            uc.lane_backend,
+                            kv_bf16_bytes,
+                            stream,
+                            None,
+                        )?;
+                    }
+                }
                 if uc.cfg.p2p_fp8 {
                     let half_aux = (uc.slot_cap_bytes / 2) & !255;
                     let my_recv_k = uc.peer_region(uc.rank, 7);
@@ -1834,7 +1900,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         (uc.peer_region(uc.rank, 7) as *mut u8).add(half_aux) as *mut c_void;
                     dk_p2p_unpack_fp8_to_bf16_checked(
                         my_recv_k,
-                        uc.peer_region(uc.rank, nxt_k_reg),
+                        uc.kv(nxt_k_reg),
                         s_ring * dkv_local,
                         dkv_local,
                         b,
@@ -1845,7 +1911,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                     );
                     dk_p2p_unpack_fp8_to_bf16_checked(
                         my_recv_v,
-                        uc.peer_region(uc.rank, nxt_v_reg),
+                        uc.kv(nxt_v_reg),
                         s_ring * dkv_local,
                         dkv_local,
                         b,
@@ -2102,6 +2168,7 @@ pub fn run_sequence_ranks<L: Send, T: Send>(
     lanes: impl IntoIterator<Item = L>,
     run: impl Fn(SequenceRank<'_>, L) -> Result<T> + Sync,
 ) -> Result<Vec<Result<T>>> {
+    let config = config.for_clique(clique);
     let exchange = if config.ring_degree > 1 { "ring" } else { "ulysses" };
     let attention_step =
         crate::current_attention_step_context().for_exchange(blocks, tokens, exchange)?;

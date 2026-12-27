@@ -114,15 +114,37 @@ fn one_rank(backend: &Arc<CudaBackend>, rows: &Rows) -> Result<Vec<f32>> {
     download(backend, &out, n)
 }
 
+/// How the ranks of a test reach each other.
+#[derive(Clone, Copy)]
+enum Link {
+    /// Each rank's kernels read and write the others' memory.
+    Direct,
+    /// As devices without peer access are linked.
+    Host,
+}
+
 /// The same attention with the rows divided among the ranks of `config`.
 fn divided(backends: &[Arc<CudaBackend>], config: Usp2dConfig, rows: &Rows) -> Result<Vec<f32>> {
+    divided_over(Link::Direct, backends, config, rows)
+}
+
+fn divided_over(
+    link: Link,
+    backends: &[Arc<CudaBackend>],
+    config: Usp2dConfig,
+    rows: &Rows,
+) -> Result<Vec<f32>> {
     let ranks = config.world_size();
     let n = rows.tokens;
     let local = config.partition_seq(n).1;
     let bytes = config.required_large_cap_bytes(1, n, HEADS, HEADS, WIDTH);
-    let clique = MultiGpuCommClique::new(backends[..ranks].to_vec(), 16384, bytes)?;
-    let layout = Usp2dScratchLayout::plan(0, config, 1, n, HEADS, WIDTH);
+    let group = backends[..ranks].to_vec();
+    let clique = match link {
+        Link::Direct => MultiGpuCommClique::new(group, 16384, bytes)?,
+        Link::Host => MultiGpuCommClique::through_host_memory(group, 16384, bytes)?,
+    };
     let run_rank = |rank: dinkster_nn::SequenceRank<'_>, backend: &Arc<CudaBackend>| {
+        let layout = Usp2dScratchLayout::plan(0, rank.config, 1, n, HEADS, WIDTH);
         let held = |all: &[f32]| {
             let (start, end) = ((rank.rank * local).min(n), ((rank.rank + 1) * local).min(n));
             upload(backend, &all[start * ROW..end * ROW], local)
@@ -229,6 +251,15 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
             // The exact exchange of the same ranks is nearer still: INT8 ran.
             let bf16 = divided(&backends, config, &rows)?;
             assert!(apart(&bf16, &exact) < 0.5 * from_exact, "{heads} by {ring} ranks");
+            // Ranks without peer access pass keys and values through host memory and
+            // attend over the same rows.
+            if heads == 1 {
+                let through = |rows| divided_over(Link::Host, &backends, config, rows);
+                assert_eq!(through(&rows)?, bf16, "{ring} ranks through host memory");
+                let (int8, report) = scheduled(REQUIRED, || through(&rows))?;
+                ran(&report, "ring");
+                assert_eq!(int8, split, "{ring} ranks through host memory, INT8");
+            }
         }
     }
 

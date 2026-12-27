@@ -6881,7 +6881,7 @@ impl MiniMaxH3Model {
                 );
                 let usp_scratch = Usp2dScratchLayout::plan(
                     wsl.total_ws,
-                    usp_cfg,
+                    pass_guard.config,
                     1,
                     seq_len,
                     NUM_HEADS,
