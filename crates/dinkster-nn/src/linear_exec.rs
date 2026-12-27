@@ -4751,7 +4751,9 @@ mod tests {
         let channels = scales + n * k / 32;
         let bias = channels + n * 4;
         let out = bias + n * 4;
-        let tile = out + m * n * 2;
+        let gate = out + m * n * 2;
+        let segments = gate + 2 * n * 4;
+        let tile = segments + m * 4;
         let capacity = 4608 * k;
         let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, tile + capacity + 256)?;
         let stream = be.compute_stream();
@@ -4766,6 +4768,9 @@ mod tests {
         ws.upload_slice(scales, &vec![0x38u8; n * k / 32], stream)?;
         ws.upload_slice(channels, &vec![1.0f32; n], stream)?;
         ws.upload_slice(bias, &vec![0.999f32; n], stream)?;
+        ws.upload_slice(gate, &vec![1.001f32; n], stream)?;
+        ws.upload_slice(gate + n * 4, &vec![-1.0f32; n], stream)?;
+        ws.upload_slice(segments, &(0..m as i32).map(|i| i % 2).collect::<Vec<_>>(), stream)?;
         // The residual cancels the rounded product, but not the FP32 sum.
         let adapter = bf16::from_f32(0.001);
         for (start, bytes, mode) in [
@@ -4773,24 +4778,34 @@ mod tests {
             (tile, capacity - 1, EpilogueMode::AddBeforeRound),
             (0, capacity, EpilogueMode::AddBeforeRound),
             (tile, capacity, EpilogueMode::AddBeforeRound),
+            (tile, capacity, EpilogueMode::SegmentedGate),
         ] {
-            let add = mode == EpilogueMode::AddBeforeRound;
+            let gated = mode == EpilogueMode::SegmentedGate;
             ws.upload_slice(out, &vec![adapter; m * n], stream)?;
             ws.upload_slice(tile + bytes, &[0x5au8; 16], stream)?;
             unsafe {
                 dinkster_kernels::dk_grouped_int8_mma(
                     ws.ptr_offset(0).cast(), ws.ptr_offset(rows).cast(), ws.ptr_offset(weight).cast(),
                     ws.ptr_offset(scales).cast(), ws.ptr_offset(channels).cast(), std::ptr::null(),
-                    ws.ptr_offset(bias).cast(), if add { ws.ptr_offset(out) } else { std::ptr::null() },
-                    std::ptr::null(), std::ptr::null(),
+                    ws.ptr_offset(bias).cast(), ws.ptr_offset(out),
+                    if gated { ws.ptr_offset(gate).cast() } else { std::ptr::null() },
+                    if gated { ws.ptr_offset(segments).cast() } else { std::ptr::null() },
                     ws.ptr_offset(out), DType::BF16.gemm_code(), m as i64, n as i64, k as i64,
                     32, 6, mode as i32, ws.ptr_offset(start).cast(), bytes, stream,
                 )?;
             }
             be.sync_compute()?;
             assert_eq!(ws.download_vec::<u8>(tile + bytes, 16)?, [0x5a; 16]);
-            let expected = bf16::from_f32((0.999 - 1.0) + if add { adapter.to_f32() } else { 0.0 });
-            assert!(ws.download_vec::<bf16>(out, m * n)?.iter().all(|&v| v == expected));
+            for (i, row) in ws.download_vec::<bf16>(out, m * n)?.chunks_exact(n).enumerate() {
+                let expected = match mode {
+                    EpilogueMode::None => bf16::from_f32(0.999 - 1.0),
+                    EpilogueMode::AddBeforeRound => bf16::from_f32((0.999 - 1.0) + adapter.to_f32()),
+                    EpilogueMode::SegmentedGate if i % 2 == 0 => bf16::ZERO,
+                    EpilogueMode::SegmentedGate => bf16::from_f32(2.0 * adapter.to_f32()),
+                    _ => unreachable!(),
+                };
+                assert!(row.iter().all(|&v| v == expected));
+            }
         }
         Ok(())
     }

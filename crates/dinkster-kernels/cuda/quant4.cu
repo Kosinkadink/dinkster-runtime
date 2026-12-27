@@ -1454,6 +1454,19 @@ __global__ void grouped_int8_unpack(const uint8_t* weight, const uint8_t* scales
     tile[i] = grouped_int8_fragment<Bits>(weight + row * (k * Bits / 8), k, i % (k / 16),
         lut, ue4m3_byte_to_f32(scales[i * 16 / group_size]));
 }
+
+// Match the direct MMA: both the projection and its gated product round to BF16.
+__global__ void grouped_segmented_gate(const __nv_bfloat16* product, const float* gate,
+    const int32_t* segments, __nv_bfloat16* out, int m, int n, int first, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m * count) return;
+    int row = i / count;
+    int col = first + i % count;
+    float g = gate[int64_t(segments[row]) * n + col];
+    auto scaled = __float2bfloat16_rn(__bfloat162float(product[i]) * g);
+    int dst = row * n + col;
+    out[dst] = __float2bfloat16_rn(__bfloat162float(out[dst]) + __bfloat162float(scaled));
+}
 #endif
 
 // Decode only the current MMA tile. A full INT8 projection can exceed the managed scratch.
@@ -3101,25 +3114,32 @@ int dk_grouped_int8_mma(const int8_t* a, const float* rows, const uint8_t* weigh
     if (m <= 0 || n <= 0 || k <= 0) return true;
 #ifdef COMFY_HAVE_CUTLASS
     const bool add = epilogue == 5 && residual == out;
-    if (scratch && dtype == 2 && (add || (!epilogue && !residual)) && !gate && !segments &&
+    const bool gated = epilogue == 1 && residual == out && gate && segments;
+    // A plain projection never reads residual, even when the caller passes its output there.
+    if (scratch && dtype == 2 && (gated || ((!epilogue || add) && !gate && !segments)) &&
         (bits == 3 || bits == 5 || bits == 6) && m >= 512 && n >= 512 && n % 128 == 0 &&
         k >= 256 && k <= 28672 && k % 64 == 0 && m <= INT32_MAX / n &&
         m <= INT32_MAX / k && n <= INT32_MAX / k &&
         !((uintptr_t(a) | uintptr_t(scratch) | uintptr_t(out) | uintptr_t(bias) |
            uintptr_t(channels) | uintptr_t(weight)) & 15)) {
-        const int tile = std::min<int64_t>(n, (24 << 20) / k / 128 * 128);
-        const size_t required = tile * k;
+        // Keep the live residual intact until the compact BF16 product has been gated.
+        const int64_t column_bytes = k + (gated ? 2 * m : 0);
+        const int tile = std::min<int64_t>(n, (24 << 20) / column_bytes / 128 * 128);
+        const size_t required = tile * column_bytes;
         auto overlaps = [&](const void* ptr, size_t bytes) {
             return ptr && uintptr_t(ptr) < uintptr_t(scratch) + required &&
                    uintptr_t(scratch) < uintptr_t(ptr) + bytes;
         };
-        if (available >= required && !overlaps(a, m*k) && !overlaps(rows, m*4) &&
+        if (tile && available >= required && !overlaps(a, m*k) && !overlaps(rows, m*4) &&
+            !overlaps(segments, m*4) && !overlaps(gate, n*4) &&
             !overlaps(weight, n*k*bits/8) && !overlaps(scales, n*k/group_size) &&
             !overlaps(channels, n*4) && !overlaps(lut, 32) && !overlaps(bias, n*4) && !overlaps(out, m*n*2)) {
             auto cuda_stream = static_cast<cudaStream_t>(stream);
+            auto output = static_cast<__nv_bfloat16*>(out);
+            auto product = reinterpret_cast<__nv_bfloat16*>(scratch + tile * k);
             auto gemm = [&](int first, int count) {
                 return dk_grouped_bf16_tile(a, scratch, rows, channels + first, bias ? bias + first : nullptr,
-                    static_cast<__nv_bfloat16*>(out) + first, m, count, k, n, add, cuda_stream);
+                    gated ? product : output + first, m, count, k, gated ? count : n, add, cuda_stream);
             };
             // Both shapes must run without any implicit allocation before we write the first tile.
             dk_cutlass_workspace_probe_begin();
@@ -3137,6 +3157,11 @@ int dk_grouped_int8_mma(const int8_t* a, const float* rows, const uint8_t* weigh
                     else unpack(std::integral_constant<int, 3>{});
                     if (cudaPeekAtLastError() != cudaSuccess || !gemm(first, count) ||
                         cudaPeekAtLastError() != cudaSuccess) return 0;
+                    if (gated) {
+                        grouped_segmented_gate<<<(m * count + 255) / 256, 256, 0, cuda_stream>>>(
+                            product, gate, segments, output, m, n, first, count);
+                        if (cudaPeekAtLastError() != cudaSuccess) return 0;
+                    }
                 }
                 return 2;
             }

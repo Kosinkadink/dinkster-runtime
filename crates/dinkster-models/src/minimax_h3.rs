@@ -4256,6 +4256,10 @@ impl MiniMaxH3Model {
 
         // Sequence scratch can redirect act_buf into QKV. Only the layout bounds the product span.
         let available_bytes = wsl.off_act - wsl.off_ci32;
+        let out_workspace = LinearWorkspace {
+            scratch: &out_proj_scratch,
+            available_bytes,
+        };
         let mlp_workspace = LinearWorkspace {
             scratch: &scratch,
             available_bytes,
@@ -4507,10 +4511,7 @@ impl MiniMaxH3Model {
                 std::ptr::null(),
                 std::ptr::null(),
                 qkv_ptr,
-                &LinearWorkspace {
-                    scratch: &out_proj_scratch,
-                    available_bytes,
-                },
+                &out_workspace,
             )?;
             dk_gated_residual_segmented_bf16(
                 h_ptr,
@@ -4522,7 +4523,7 @@ impl MiniMaxH3Model {
                 s_ptr,
             );
         } else {
-            exec_linear(
+            exec_linear_with_workspace(
                 be,
                 &sp.out_proj,
                 blob_ptr,
@@ -4537,7 +4538,7 @@ impl MiniMaxH3Model {
                 gate_msa,
                 seg_ptr,
                 h_ptr,
-                &out_proj_scratch,
+                &out_workspace,
             )?;
         }
 
@@ -4643,7 +4644,7 @@ impl MiniMaxH3Model {
                     s_ptr,
                 );
             } else {
-                exec_linear(
+                exec_linear_with_workspace(
                     be,
                     &sp.fc2,
                     blob_ptr,
@@ -4658,7 +4659,7 @@ impl MiniMaxH3Model {
                     gate_mlp,
                     seg_tile,
                     h_tile,
-                    &scratch,
+                    &mlp_workspace,
                 )?;
             }
 
