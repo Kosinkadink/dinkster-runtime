@@ -5544,7 +5544,8 @@ class RankPlan(NamedTuple):
     """The devices a sample runs on and its split. `devices` are their places among the
     devices the sample was offered, in rank order, and `ranks` how many there are.
     `reason` says why the requested split or some offered devices are not used, and is
-    empty when they all are."""
+    empty when they all are. The report a sample makes after a sequence split also says
+    there what the split ran for an attention method the sample names."""
 
     ranks: int
     split: str
@@ -5582,9 +5583,10 @@ def sampling_ranks(
     each device of the split. Required shares run the cut they name, each device ending at
     the block nearest its share, or the sample fails when a device cannot hold its blocks.
     Preferred shares may run a cut the devices' memory moved; the sample's dispatch reason
-    then names the cut that ran and the one the shares ask for. A sequence split that
-    replaced a named attention method with exact attention reports again after the
-    sample, with this plan's reason and then the method and why.
+    then names the cut that ran and the one the shares ask for. A sequence split of a
+    sample that names an attention method without a schedule reports again after the
+    sample, with this plan's reason and then what its passes ran: the method, or exact
+    attention in its place and why.
     """
     lib = _get_ffi()
     chosen: list[tuple[int, str, str]] = []

@@ -1,7 +1,7 @@
 use super::{AttentionOptions, AttentionPrecisionPolicy as Method, AttentionStepContext};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, ffi::c_void, sync::Arc, sync::Mutex};
+use std::{collections::BTreeMap, collections::BTreeSet, ffi::c_void, sync::Arc, sync::Mutex};
 
 fn method<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Method, D::Error> {
     Method::from_name(&String::deserialize(d)?).map_err(serde::de::Error::custom)
@@ -66,20 +66,51 @@ pub struct ExchangePlan {
     methods: Vec<Option<Method>>,
 }
 
-/// What a sample's sequence-split passes ran in place of a method the sample names
-/// without a schedule, which reports nothing by itself. A sampler that wants to know
-/// sets one in the step context (`AttentionStepContext::replaced`).
+/// What a sample's sequence-split passes ran for a method the sample names without a
+/// schedule, which reports nothing by itself: by method and exchange, in how many
+/// blocks of how many passes the exchange ran the method, and in how many exact
+/// attention replaced it and why. A sampler that wants to know sets one in the step
+/// context (`AttentionStepContext::exchanged`).
 #[derive(Debug, Default)]
-pub struct ExchangeRecord(Mutex<BTreeSet<(&'static str, &'static str, &'static str)>>);
+pub struct ExchangeRecord(Mutex<BTreeMap<(&'static str, &'static str), ExchangeOutcome>>);
+
+#[derive(Debug, Default)]
+struct ExchangeOutcome {
+    ran: usize,
+    replaced: BTreeMap<&'static str, usize>,
+}
 
 impl ExchangeRecord {
-    /// A clause for each method an exchange replaced with exact attention, and why.
-    pub fn replaced(&self) -> Vec<String> {
-        let replaced = self.0.lock().unwrap();
-        let clause = |(method, exchange, reason): &(&str, &str, &str)| {
-            format!("{method} attention gave way to exact attention in {exchange}: {reason}")
-        };
-        replaced.iter().map(clause).collect()
+    fn note(&self, method: Method, exchange: &'static str, replaced: Option<&'static str>) {
+        let mut outcomes = self.0.lock().unwrap();
+        let outcome = outcomes.entry((method.as_str(), exchange)).or_default();
+        match replaced {
+            Some(reason) => *outcome.replaced.entry(reason).or_default() += 1,
+            None => outcome.ran += 1,
+        }
+    }
+
+    /// A clause for each method and exchange: that the exchange ran the method, that
+    /// exact attention replaced it and why, or how often each happened.
+    pub fn said(&self) -> Vec<String> {
+        let outcomes = self.0.lock().unwrap();
+        let mut said = Vec::new();
+        for ((method, exchange), outcome) in outcomes.iter() {
+            let reasons: Vec<&str> = outcome.replaced.keys().copied().collect();
+            let calls = outcome.ran + outcome.replaced.values().sum::<usize>();
+            match (outcome.ran, reasons.as_slice()) {
+                (_, []) => said.push(format!("{method} attention ran in {exchange}")),
+                (0, reasons) => said.extend(reasons.iter().map(|reason| {
+                    format!("{method} attention gave way to exact attention in {exchange}: {reason}")
+                })),
+                (ran, reasons) => said.push(format!(
+                    "{method} attention ran in {ran} of {calls} {exchange} attention calls and \
+                     gave way to exact attention in the others: {}",
+                    reasons.join(", ")
+                )),
+            }
+        }
+        said
     }
 }
 
@@ -317,7 +348,9 @@ impl AttentionStepContext {
     /// kernel for it and every rank can run it. Where it has the kernel and a rank
     /// cannot, every rank runs exact attention. Where it has none, Ring runs exact
     /// attention and a whole-head call is dispatched as a call outside an exchange is.
-    /// Each replacement by exact attention is noted in `self.replaced`, when one is set.
+    /// What the exchange does with a method it has a kernel for, run it or replace it
+    /// with exact attention, is noted for each block in `self.exchanged`, when one is
+    /// set, as is a method Ring has no kernel for.
     pub fn for_exchange(
         mut self,
         blocks: usize,
@@ -396,11 +429,16 @@ impl AttentionStepContext {
                     (_, false) => "Sequence exchange requires its own attention kernel",
                     (_, true) => match short.or(declined(method, true).map(|(_, reason)| reason)) {
                         Some(reason) => reason,
-                        None => return Some(method),
+                        None => {
+                            if let Some(record) = &self.exchanged {
+                                record.note(method, actual, None);
+                            }
+                            return Some(method);
+                        }
                     },
                 };
-                if let Some(record) = &self.replaced {
-                    record.0.lock().unwrap().insert((method.as_str(), actual, reason));
+                if let Some(record) = &self.exchanged {
+                    record.note(method, actual, Some(reason));
                 }
                 Some(Method::AutoExact)
             };

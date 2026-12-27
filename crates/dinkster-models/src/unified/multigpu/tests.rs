@@ -632,7 +632,10 @@ impl DiffusionModel for Rank {
         let [peer] = peers else {
             bail!("expected two ranks")
         };
+        let exchange = if config.ring_degree > 1 { "ring" } else { "ulysses" };
         Ok(Box::new(move |video, audio, sigma, cond| {
+            // A model settles the attention of each pass before its ranks start.
+            dinkster_nn::current_attention_step_context().for_exchange(1, video.len(), exchange, &[])?;
             let (v, _) = self.eval_dual_velocity_host_f32(
                 video,
                 audio,
@@ -1334,6 +1337,61 @@ fn a_sample_under_budgets_runs_the_split_and_the_ranks_its_plan_chose() -> Resul
     assert_eq!((reported, ran), (told(&[1, 2], "guidance", &small(0)), vec![0, 1, 1]));
     let (reported, ran) = sample(&mut three, &[2, 0, 1], Some(&[100, 50, 100]), "auto")?;
     assert_eq!((reported, ran), (told(&[0, 2], "guidance", &small(1)), vec![0, 1, 1]));
+    Ok(())
+}
+
+/// A sample that names an attention method without a schedule is told, when its
+/// sequence split has run, what the split's exchanges ran for the method. The ranks
+/// compute in host memory, which has no direct link, so a required Ring runs them.
+#[test]
+fn a_sequence_split_tells_a_sample_what_it_ran_for_the_method_the_sample_names() -> Result<()> {
+    use dinkster_nn::{AttentionOptions, AttentionPrecisionPolicy as Method};
+    let mut group = engine(2)?;
+    group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+    group.sequence_heads = H3_HEADS;
+    group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
+    group.secondary_per_t = (2, 1);
+    let cond = DiffusionConditioning::default();
+    // What a sample that names `method`, for sequences of at least `least` tokens, reports.
+    let mut told = |method: Method, least: u32| -> Result<Vec<String>> {
+        let mut told = Vec::new();
+        let options = AttentionOptions { min_tokens: least, ..AttentionOptions::from_policy(method) };
+        let guider = CFGGuider {
+            cfg_scale: 2.,
+            sampler: SamplerKind::Euler,
+            attention_policy: method,
+            attention_options: Some(options),
+            ..Default::default()
+        };
+        group.sample_f32(
+            &[0, 1],
+            None,
+            SamplingStrategy::parse("require:ring")?,
+            &guider,
+            vec![0.4; 24],
+            vec![-0.2; 32],
+            DiffusionTensorShape::bcfhw(1, 2, 3, 2, 2),
+            16,
+            &[1., 0.5, 0.],
+            &cond,
+            Some(&cond),
+            &[],
+            &[],
+            |ranks, split, reason| {
+                told.push(format!("{} {split}: {reason}", ranks.len()));
+                Ok(())
+            },
+        )?;
+        Ok(told)
+    };
+    let ring = "2 ring: GPU 1 has no usable direct link to the GPUs before it, so every GPU of Ring \
+                passes keys and values through host memory";
+    // Exact attention by request says nothing more.
+    assert_eq!(told(Method::AutoExact, 0)?, [ring]);
+    assert_eq!(told(Method::CkInt8, 0)?, [ring.to_string(), format!("{ring}; ck_int8 attention ran in ring")]);
+    let short = "ck_int8 attention gave way to exact attention in ring: Sequence is below the \
+                 quantized attention threshold";
+    assert_eq!(told(Method::CkInt8, 1 << 20)?, [ring.to_string(), format!("{ring}; {short}")]);
     Ok(())
 }
 
