@@ -65,12 +65,10 @@ fn a_checkpoint_states_the_heads_its_sequence_split_divides() -> Result<()> {
 #[test]
 fn the_planner_gives_each_wan_width_the_ranks_its_heads_divide_among() -> Result<()> {
     let backend = CudaBackend::open_kind(BackendKind::Cpu, 0, usize::MAX)?;
-    for (width, blocks, heads) in [(1536, 30, 12), (3072, 30, 24), (5120, 40, 40)] {
-        let path = write_wan_header(&format!("width-{width}"), width, blocks);
-        assert_eq!(stated(&path)?, Some(heads));
-        std::fs::remove_file(path)?;
+    for (width, heads) in [(1536, 12), (3072, 24), (5120, 40)] {
         // One block of zeros, read where the file maps them.
-        let path = write_wan_header(&format!("loaded-{width}"), width, 1);
+        let path = write_wan_header(&format!("width-{width}"), width);
+        assert_eq!(stated(&path)?, Some(heads));
         let loaded = WanEngine::load(&backend, &path)?;
         assert_eq!((loaded.num_heads(), loaded.sequence_heads()), (heads, Some(heads)));
         drop(loaded);

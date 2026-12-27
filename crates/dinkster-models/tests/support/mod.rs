@@ -40,9 +40,10 @@ impl Tensors {
     /// Writes the tensors to a new file in the system's temporary directory and returns
     /// its path. Values differ from weight to weight, so every token's prediction depends
     /// on every other token's, and norm scales stay near one. Without `values` the file
-    /// has the header alone and a hole where the weights would be, which costs no disk
-    /// and reads as zeros. `name` keeps the files of tests that run beside each other
-    /// apart.
+    /// has the header alone and a hole where the weights would be, which reads as zeros.
+    /// The hole costs no disk where the file system keeps holes; NTFS allocates it, so a
+    /// test keeps such a file small. `name` keeps the files of tests that run beside each
+    /// other apart.
     fn write(&self, name: &str, values: bool) -> PathBuf {
         let mut header = String::from("{");
         let mut data = Vec::new();
@@ -99,10 +100,10 @@ pub fn write_tiny_image_wan(name: &str) -> PathBuf {
     wan(DIM, LATENT_CHANNELS + IMAGE_CHANNELS, 512, 3, &[]).write(name, true)
 }
 
-/// Writes the header of a Wan text-to-video transformer of `width` and `blocks` blocks,
-/// as Wan 2.1 and 2.2 publish them, with a hole for its weights.
-pub fn write_wan_header(name: &str, width: usize, blocks: usize) -> PathBuf {
-    wan(width, LATENT_CHANNELS, 4 * width, blocks, &[]).write(name, false)
+/// Writes the header of a Wan text-to-video transformer of `width`, as Wan 2.1 and 2.2
+/// publish them but with one block, and a hole for its weights: 1.7 GB for the widest.
+pub fn write_wan_header(name: &str, width: usize) -> PathBuf {
+    wan(width, LATENT_CHANNELS, 4 * width, 1, &[]).write(name, false)
 }
 
 fn wan(dim: usize, reads: usize, ffn: usize, blocks: usize, extra: &[&str]) -> Tensors {
