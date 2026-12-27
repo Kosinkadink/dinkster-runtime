@@ -46,16 +46,22 @@
 // turn and keeps it while it has work there, and work that waits holds back all work
 // behind it in its queue, whichever stream that is from. A kernel that has started
 // holds nothing back. A copy to or from host memory is held back even when it waits
-// for no event itself. --other-device has not been run: whether two devices share the
-// queues is not measured.
+// for no event itself.
+//
+// With --other-device, on two RTX PRO 6000 Blackwell with a direct link, same driver:
+//   kernel kernel --others-wait, to-host to-host   none, with the waiting stream on
+//                              either device; on one device each card holds back the
+//                              streams the RTX 4070 Ti does
+// So two devices do not share the queues.
 //
 // The ranks of a Ring queue each step's transfer of keys and values behind an event,
 // and the meeting kernel after it behind another. Ranks that share a device and queue
 // their pass ahead can therefore stop each other: a later step's transfer, which waits
 // for a meeting, holds back a peer's transfer for the current step, which that meeting
-// waits for. Ranks that share a device, and ranks that pass keys and values through
-// host memory, wait on the host for each meeting before they queue what follows it
-// (`Usp2dAttentionContext::met`).
+// waits for. That stops ranks that share a device and ranks that pass keys and values
+// through host memory. Every rank waits on the host for each meeting before it queues
+// what follows it (`Usp2dAttentionContext::met`); ranks on devices of their own need
+// that for the calls `plan_query_during_spin.cu` measures.
 #include <cuda_runtime.h>
 #include <chrono>
 #include <cstdio>
