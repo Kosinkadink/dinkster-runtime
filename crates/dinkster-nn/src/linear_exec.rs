@@ -3539,7 +3539,7 @@ pub unsafe fn exec_linear(
                         act_s2,
                         w_s2_ptr,
                         b_f32_ptr,
-                        std::ptr::null(),
+                        epi_dst.cast_const(),
                         std::ptr::null(),
                         std::ptr::null(),
                         epi_dst,
@@ -3661,8 +3661,8 @@ pub unsafe fn exec_linear(
                 stream,
             )?;
 
-            // Fast W4A16 Tensor-Core MMA (`M <= 64`): reads 4-bit weights ONCE directly from HBM (`0` global BF16 tile writes)
-            let ran_w4a16 = if m <= 64 && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
+            // The small-row MMA overwrites its destination and cannot add an adapter result.
+            let ran_w4a16 = if beta == 0.0 && m <= 64 && (act_dtype == DType::BF16 || act_dtype == DType::F16) {
                 dk_nvfp4_w4a16_mma_gemm(
                     x_for_main,
                     w_fp4_ptr,
