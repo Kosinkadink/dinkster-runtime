@@ -62,7 +62,7 @@ use dinkster_models::managed::{
     ManagedGrant, Resting, Running, SampledLatent,
 };
 use dinkster_models::unified::{
-    DiffusionConditioning, DiffusionFamilyKind, UniversalMultiGpuEngine,
+    DiffusionConditioning, DiffusionFamilyKind, RankBudgets, UniversalMultiGpuEngine,
 };
 use dinkster_models::unified::HostCopy;
 use dinkster_models::wan::samples_from_text_alone;
@@ -192,6 +192,23 @@ pub(crate) struct Sampling<'a, T> {
     pub(crate) running: Option<Call>,
     pub(crate) engine: &'a mut T,
     weights: Option<(&'static str, PathBuf)>,
+    /// The budgets the sampler chooses its split and ranks from, as the plan of the
+    /// call's devices did. A call under no grant has none: it samples what it is asked.
+    pub(crate) budgets: Option<GrantedBudgets>,
+}
+
+/// What the device of each rank a call samples on may map under the call's grant, in
+/// the order the call names the ranks, and the bytes a rank maps to keep the declared
+/// weights whole.
+pub(crate) struct GrantedBudgets {
+    limits: Vec<usize>,
+    whole: usize,
+}
+
+impl GrantedBudgets {
+    pub(crate) fn of(budgets: &Option<Self>) -> Option<RankBudgets<'_>> {
+        budgets.as_ref().map(|held| RankBudgets { granted: &held.limits, whole: held.whole })
+    }
 }
 
 impl<T> Sampling<'_, T> {
@@ -354,15 +371,22 @@ impl<T> Execution<T> {
         match &mut self.0 {
             Kept::Ungranted(engine) => {
                 Self::direct()?;
-                Ok(Sampling { running: None, engine, weights: None })
+                Ok(Sampling { running: None, engine, weights: None, budgets: None })
             }
             Kept::Managed(bound) => {
                 let running = bound.begin()?;
                 let loaded = bound.held.loaded_from().first();
                 let weights = loaded.map(|loaded| (loaded.role, loaded.path.clone()));
+                // A device's limit is the one the call's own grant assigned it with.
+                let limit = |&rank: &usize| {
+                    let device = bound.held.backends().get(rank).context("The call samples on a rank the model is not loaded on")?;
+                    Ok(running.device_limit(device))
+                };
+                let limits = ranks.iter().map(limit).collect::<Result<Vec<usize>>>()?;
                 let engine = bound.held.run_on_ranks(&running, ranks)?;
                 running.authorize_sample(steps, sampler, latent)?;
-                Ok(Sampling { running: Some(running), engine, weights })
+                let budgets = Some(GrantedBudgets { limits, whole: running.whole_on_device()? });
+                Ok(Sampling { running: Some(running), engine, weights, budgets })
             }
         }
     }
@@ -591,7 +615,10 @@ pub unsafe extern "C" fn dk_managed_grant_loaded(
 /// Gives the call numbered `grant` the device behind `backend`, then sets the device's
 /// limit with `resize`. Both are done as one call under the grant: a close that arrives
 /// in between waits for the limit to be set, so it is never set on a device the grant
-/// has let go, which another call may hold by then with a limit of its own.
+/// has let go, which another call may hold by then with a limit of its own. The grant
+/// keeps the limit `resize` set, which is the one its sampling calls choose their split
+/// from, also when another live grant raises the device's limit later. A limit that
+/// was refused leaves the grant the one it kept before.
 fn assign_device(
     grant: u64,
     backend: Result<&Arc<CudaBackend>>,
@@ -604,7 +631,11 @@ fn assign_device(
     // The device is the call's before its budget is touched, so a backend the call
     // is refused keeps its budget and its memory.
     call.assign_device(backend)?;
-    Ok(resize(backend, budget_bytes))
+    let limit = resize(backend, budget_bytes);
+    if limit > 0 {
+        call.keep_device_limit(backend, limit);
+    }
+    Ok(limit)
 }
 
 /// Gives the call the device behind `backend` with a total byte limit of `budget_bytes`,
@@ -1287,6 +1318,7 @@ pub unsafe extern "C" fn dk_managed_minimax_audio_vae_bind(
 mod tests {
     use super::*;
     use crate::host_admission::admit_demand;
+    use dinkster_hal::ComputeBackend;
     use dinkster_models::host_demand::HostDemand;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -1902,6 +1934,51 @@ mod tests {
 
         let mut ungranted = Execution::ungranted(());
         assert!(ungranted.run_sample(&[0], 30, "heun", image(1, 1)).unwrap().running.is_none());
+    }
+
+    /// A sampling call chooses its split from the limit its own grant assigned each
+    /// device with. Two live grants can hold one device, and the one assigned last sets
+    /// the device's limit, so the device's limit is not the other call's. A call is
+    /// never told more than the device honors now either.
+    #[test]
+    fn a_sampling_call_selects_with_the_limit_its_own_grant_assigned_a_shared_device() {
+        let _device = dinkster_hal::device_test_guard();
+        let backend = CudaBackend::new(BUDGET).unwrap();
+        let assigned = |bytes: usize| {
+            let spec = r#"{"weights": [], "ranks": 1, "schedule": {"steps": 20, "sampler": "euler"},
+                "latent": [1, 16, 96, 128]}"#;
+            let spec = std::ffi::CString::new(spec).unwrap();
+            let none = std::ptr::null();
+            let number = unsafe { dk_managed_grant_open(spec.as_ptr(), none, 0, none, 0, &mut [0; 2]) };
+            assert_ne!(number, 0);
+            let limit = assign_device(number, Ok(&backend), bytes, resize_budget).unwrap();
+            assert!(0 < limit && limit <= bytes, "{limit} of {bytes}");
+            let grant = live(number).unwrap();
+            let handle = stage(&grant, vec![backend.clone()], Vec::new());
+            (number, limit, grant, handle)
+        };
+        type Held = (u64, usize, Arc<ManagedGrant>, Execution<()>);
+        let limits = |(_, _, grant, handle): &mut Held| {
+            handle.bind(grant).unwrap();
+            let image = SampledLatent::Image { height: 96, width: 128 };
+            handle.run_sample(&[0], 20, "euler", image).unwrap().budgets.unwrap().limits
+        };
+
+        let mut low = assigned(BUDGET / 2);
+        let mut high = assigned(BUDGET);
+        assert!(low.1 < high.1 && backend.vram_budget_bytes() == high.1);
+        assert_eq!((limits(&mut low), limits(&mut high)), (vec![low.1], vec![high.1]));
+        // A limit the device's allocations do not fit leaves the device as it was, at
+        // the other grant's limit, and the call at the limit it kept.
+        assert_eq!(assign_device(low.0, Ok(&backend), BUDGET / 4, |_, _| 0).unwrap(), 0);
+        assert_eq!((limits(&mut low), limits(&mut high)), (vec![low.1], vec![high.1]));
+        // Lowered under both since, the device honors neither limit.
+        let less = low.1 / 2;
+        backend.set_budget_bytes(less);
+        assert_eq!(backend.vram_budget_bytes(), less);
+        assert_eq!((limits(&mut low), limits(&mut high)), (vec![less], vec![less]));
+        dk_managed_grant_close(low.0);
+        dk_managed_grant_close(high.0);
     }
 
     /// Two callers share a model, each with its own grant. Whichever binds last, each

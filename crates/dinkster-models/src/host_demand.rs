@@ -191,6 +191,21 @@ pub enum WeightSpec {
     WanVideoDecoder { path: PathBuf, latent: [usize; 3] },
 }
 
+/// The bytes a rank maps to keep `weights` whole on its device: every block it would
+/// otherwise read again each step, and its own adapter factors. With them, the traits of
+/// each diffusion model among the weights. Neither depends on a schedule: rows computed
+/// for one stay on the host. A call's devices are chosen from this figure and it samples
+/// with it (`RankBudgets::whole`).
+pub fn whole_on_device(weights: &[WeightSpec]) -> Result<(usize, Vec<SamplingTraits>)> {
+    let (mut whole, mut sampled) = (0usize, Vec::new());
+    for weights in weights {
+        let (demand, traits) = weights.planned(None)?;
+        whole = whole.checked_add(demand.streamed + demand.factors).context("Invalid weight sizes")?;
+        sampled.extend(traits);
+    }
+    Ok((whole, sampled))
+}
+
 impl WeightSpec {
     /// The host layout of the weights, and the rows they compute for a call that samples
     /// `schedule`.

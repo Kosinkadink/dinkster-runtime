@@ -264,7 +264,9 @@ class DinksterQwenImageSampler(_DiffusionRanks):
         `granted_devices` ranks. The runtime chooses the split from `strategy`, takes
         the first of those ranks the split uses, and reports its choice to `dispatch`,
         again when a later prediction of a preferred weights split moves its cut or
-        leaves it no cut and the sample goes on with one device.
+        leaves it no cut and the sample goes on with one device. Under a grant those
+        are the ranks the grant's limits choose; `dispatch` is told their places among the
+        devices the sample was handed.
         """
         if min(height, width) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")
