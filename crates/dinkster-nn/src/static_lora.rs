@@ -629,6 +629,11 @@ impl StaticLoraArenaController {
         self.on_arrival.is_some()
     }
 
+    pub(crate) fn arrival_modules(&self) -> HashSet<String> {
+        self.on_arrival.iter().flat_map(|plan| plan.sites_by_block.iter().flatten())
+            .map(|site| site.checkpoint_prefix.clone()).collect()
+    }
+
     pub(crate) fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
         Some(self.on_arrival.as_ref()?.host.clone())
     }

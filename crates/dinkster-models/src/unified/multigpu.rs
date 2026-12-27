@@ -1002,9 +1002,9 @@ impl UniversalMultiGpuEngine {
     }
 
     /// Unlike checkpoint pages, each replica owns its own packed LoRA factors.
-    pub fn factor_owner(&mut self, rank: usize) -> Result<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+    pub fn factor_owners(&mut self, rank: usize) -> Result<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
         self.workgroup.with_ranks(|ranks| {
-            Ok(ranks.get(rank).context("Unknown diffusion rank")?.model.factor_owner())
+            Ok(ranks.get(rank).context("Unknown diffusion rank")?.model.factor_owners())
         })
     }
 
