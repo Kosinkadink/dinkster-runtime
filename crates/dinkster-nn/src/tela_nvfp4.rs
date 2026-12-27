@@ -143,3 +143,104 @@ pub(super) fn pack(
         },
     })
 }
+
+#[test]
+fn tela_weight_and_correction_use_the_same_input_coordinates() -> Result<()> {
+    use crate::{pack_combined_linears_col_sharded, pack_linear_row_sharded, BlobBuilder};
+    use dinkster_safetensors::{write_raw_safetensors, RawSafetensorEntry};
+
+    let path = std::env::temp_dir().join(format!("tela-nvfp4-{}.safetensors", std::process::id()));
+    let mut weight = vec![0u8; 128 * 64];
+    let mut scales = vec![0x38; 128 * 8];
+    let mut smooth = vec![bf16::ONE; 128];
+    let mut down = vec![bf16::ZERO; 32 * 128];
+    let mut up = vec![bf16::ZERO; 128 * 32];
+    // Output 97, input 82: E2M1 (3, -1), E4M3 scale 2, global scale 0.5.
+    weight[97 * 64 + 41] = 0xa5;
+    scales[97 * 8 + 5] = 0x40;
+    smooth[82] = bf16::from_f32(4.);
+    down[7 * 128 + 82] = bf16::from_f32(6.);
+    up[97 * 32 + 7] = bf16::from_f32(2.);
+    write_raw_safetensors(
+        &path,
+        &[
+            ("format", "nvfp4"),
+            ("self_contained", "true"),
+            ("cache_tag", "h3_nvfp4_hsvd_r32_v3"),
+            ("block_size", "16"),
+            ("hadamard", "none"),
+        ],
+        &[
+            RawSafetensorEntry {
+                name: "p.weight",
+                dtype: "U8",
+                shape: &[128, 64],
+                data: &weight,
+            },
+            RawSafetensorEntry {
+                name: "p.weight_scale",
+                dtype: "F8_E4M3",
+                shape: &[128, 8],
+                data: &scales,
+            },
+            RawSafetensorEntry {
+                name: "p.weight_scale_2",
+                dtype: "F32",
+                shape: &[],
+                data: &0.5f32.to_le_bytes(),
+            },
+            RawSafetensorEntry {
+                name: "p.smooth_scale",
+                dtype: "BF16",
+                shape: &[128],
+                data: bytemuck::cast_slice(&smooth),
+            },
+            RawSafetensorEntry {
+                name: "p.lora_down",
+                dtype: "BF16",
+                shape: &[32, 128],
+                data: bytemuck::cast_slice(&down),
+            },
+            RawSafetensorEntry {
+                name: "p.lora_up",
+                dtype: "BF16",
+                shape: &[128, 32],
+                data: bytemuck::cast_slice(&up),
+            },
+        ],
+    )?;
+    let st = SafetensorsFile::open(&path)?;
+    for (world, rank, column) in [(1, 0, false), (2, 1, false), (2, 1, true)] {
+        let mut b = BlobBuilder::with_capacity(0);
+        let spec = if column {
+            pack_combined_linears_col_sharded(&st, &["p"], rank, world, DType::BF16, &mut b)?
+        } else {
+            pack_linear_row_sharded(&st, "p", rank, world, DType::BF16, &mut b)?
+        };
+        let LinearEncoding::NvFp4 {
+            w_fp4_off,
+            sfb_ue4m3_off,
+            w_scale2_f32_off,
+            svd: Some(svd),
+            ..
+        } = spec.encoding
+        else {
+            panic!("lost NVFP4 correction")
+        };
+        let (r, c) = (97 % spec.out_features, 82 % spec.in_features);
+        let data = b.finish_vec();
+        let read = |off| bf16::from_le_bytes([data[off], data[off + 1]]).to_f32();
+        let index = r * spec.in_features + c;
+        assert_eq!(data[w_fp4_off + index / 2], 0xa5);
+        assert_eq!(data[sfb_ue4m3_off + index / 16], 0x40);
+        let s = w_scale2_f32_off + 4 * r;
+        let global = f32::from_le_bytes(data[s..s + 4].try_into()?);
+        let main = 3. * 2. * global / read(svd.smooth_off.unwrap() + 2 * c);
+        let correction = read(svd.down_bf16_off + 2 * (7 * spec.in_features + c))
+            * read(svd.up_bf16_off + 2 * (r * svd.rank + 7));
+        assert_eq!(main + correction, 3.75);
+    }
+    drop(st);
+    std::fs::remove_file(path)?;
+    Ok(())
+}
