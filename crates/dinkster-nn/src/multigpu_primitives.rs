@@ -1474,6 +1474,25 @@ impl<'a> Usp2dAttentionContext<'a> {
             None => self.peer_region(self.rank, region_idx),
         }
     }
+
+    /// Called once this rank has queued a meeting. A rank that passes keys and values
+    /// through host memory waits here, on the host, until the meeting has happened, so
+    /// that nothing it queues afterwards waits for a peer.
+    ///
+    /// The driver runs work that waits for another stream's event through a few queues
+    /// that every stream of a device shares: four for copies to host memory, four for
+    /// copies from it, eight for kernels and copies within the device. Work that waits
+    /// in a queue holds back all work behind it, whichever stream that is from
+    /// (`benches/streams_behind_event.cu`). A rank that queued its whole pass ahead
+    /// would leave a later step's copy out waiting for a meeting. A peer whose copy out
+    /// for the current step came behind that one could not finish the step, the meeting
+    /// would never happen, and no rank would move.
+    fn met(&self) -> Result<()> {
+        if self.kv_local.is_some() {
+            self.lane_backend.sync_compute()?;
+        }
+        Ok(())
+    }
 }
 
 /// Universal 2D `(ulysses_degree, ring_degree)` sequence-parallel FlashAttention-2 executor:
@@ -1717,6 +1736,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             stream,
         );
         dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+        uc.met()?;
         (q, q_stride_b, q_stride_s)
     };
 
@@ -1994,6 +2014,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                     world_size as i32,
                     stream,
                 );
+                uc.met()?;
                 if uc.kv_local.is_some() && !uc.cfg.p2p_fp8 {
                     // What the rank before sent has arrived in host memory: bring it
                     // onto this device before the next step attends over it.
@@ -2046,6 +2067,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                             world_size as i32,
                             stream,
                         );
+                        uc.met()?;
                     }
                 }
             }
