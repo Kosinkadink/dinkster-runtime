@@ -246,6 +246,12 @@ pub struct LinearScratch {
     pub act_buf: *mut c_void, // [max_M, max_K] for dense fallback input_act
 }
 
+/// Only the allocator can certify unused bytes starting at `scratch.c_i32` on the compute stream.
+pub struct LinearWorkspace<'a> {
+    pub scratch: &'a LinearScratch,
+    pub available_bytes: usize,
+}
+
 /// A full projection writes directly to its destination. A partial projection
 /// also needs the packed output after the aligned weights, before the next activation.
 fn dequant_columns(m: usize, k: usize, n: usize) -> Result<usize> {
@@ -1771,7 +1777,7 @@ unsafe fn exec_linear_f32_acts(
                 if residual.is_null() { residual } else { residual.cast::<f32>().add(start * n).cast() },
                 std::ptr::null(), std::ptr::null(), out.cast::<f32>().add(start * n).cast(),
                 DType::F32.gemm_code(), count, n as i64, k as i64, group_size as i32, bits as i32,
-                epilogue as i32, stream,
+                epilogue as i32, std::ptr::null_mut(), 0, stream,
             )?;
         }
         return Ok(());
@@ -1989,6 +1995,31 @@ pub unsafe fn exec_linear(
     out: *mut c_void,
     scratch: &LinearScratch,
 ) -> Result<()> {
+    exec_linear_with_workspace(
+        backend, spec, blob_gpu_base, x, m, act_dtype, input_act, rms_w_ptr, rms_eps, epilogue,
+        residual_in_out, gate_or_scale, seg_ids, out, &LinearWorkspace { scratch, available_bytes: 0 },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn exec_linear_with_workspace(
+    backend: &CudaBackend,
+    spec: &LinearSpec,
+    blob_gpu_base: *const c_void,
+    x: *const c_void,
+    m: usize,
+    act_dtype: DType,
+    input_act: InputAct,
+    rms_w_ptr: *const c_void,
+    rms_eps: f32,
+    epilogue: EpilogueMode,
+    residual_in_out: *mut c_void,
+    gate_or_scale: *const f32,
+    seg_ids: *const i32,
+    out: *mut c_void,
+    workspace: &LinearWorkspace<'_>,
+) -> Result<()> {
+    let scratch = workspace.scratch;
     let stream = backend.compute_stream();
     let n = spec.out_features;
     let k = spec.in_features;
@@ -3958,7 +3989,8 @@ pub unsafe fn exec_linear(
                     dinkster_kernels::dk_grouped_int8_mma(
                         scratch.q_act_i8, scratch.row_scales, w_q4_ptr, s_rel_ptr, s_chan_ptr,
                         cb_ptr, b_f32_ptr, residual, gate, segments, dst, act_dtype.gemm_code(),
-                        m as i64, n as i64, k as i64, *group_size as i32, *bits as i32, mode, stream,
+                        m as i64, n as i64, k as i64, *group_size as i32, *bits as i32, mode,
+                        scratch.c_i32.cast(), if svd.is_none() { workspace.available_bytes } else { 0 }, stream,
                     )?;
                     Ok(true)
                 };
@@ -4652,6 +4684,55 @@ pub unsafe fn exec_linear_gemv_m1_f32(
 mod tests {
     use super::*;
     use half::bf16;
+
+    #[test]
+    fn grouped_projection_preserves_live_rows_and_fp32_bias() -> Result<()> {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(4 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        let (m, n, k) = (512, 512, 256);
+        let rows = m * k;
+        let weight = rows + m * 4;
+        let scales = weight + n * k * 6 / 8;
+        let channels = scales + n * k / 32;
+        let bias = channels + n * 4;
+        let out = bias + n * 4;
+        let tile = out + m * n * 2;
+        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, tile + n * k + 256)?;
+        let stream = be.compute_stream();
+        // Every W6 code is 33 (+1). The product is -1, so rounding the bias to BF16 loses the result.
+        let mut packed = vec![0x11u8; n * k * 6 / 8];
+        for row in packed.chunks_exact_mut(k * 6 / 8) {
+            row[k / 2..].fill(0xaa);
+        }
+        ws.upload_slice(0, &vec![-1i8; m * k], stream)?;
+        ws.upload_slice(rows, &vec![1.0f32 / k as f32; m], stream)?;
+        ws.upload_slice(weight, &packed, stream)?;
+        ws.upload_slice(scales, &vec![0x38u8; n * k / 32], stream)?;
+        ws.upload_slice(channels, &vec![1.0f32; n], stream)?;
+        ws.upload_slice(bias, &vec![0.999f32; n], stream)?;
+        for (start, bytes) in [(tile, n * k - 1), (0, n * k), (tile, n * k)] {
+            ws.upload_slice(tile + bytes, &[0x5au8; 16], stream)?;
+            unsafe {
+                dinkster_kernels::dk_grouped_int8_mma(
+                    ws.ptr_offset(0).cast(), ws.ptr_offset(rows).cast(), ws.ptr_offset(weight).cast(),
+                    ws.ptr_offset(scales).cast(), ws.ptr_offset(channels).cast(), std::ptr::null(),
+                    ws.ptr_offset(bias).cast(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                    ws.ptr_offset(out), DType::BF16.gemm_code(), m as i64, n as i64, k as i64,
+                    32, 6, 0, ws.ptr_offset(start).cast(), bytes, stream,
+                )?;
+            }
+            be.sync_compute()?;
+            assert_eq!(ws.download_vec::<u8>(tile + bytes, 16)?, [0x5a; 16]);
+            assert!(ws.download_vec::<bf16>(out, m * n)?.iter().all(|&v| v == bf16::from_f32(0.999 - 1.0)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn fp8_column_tiles_leave_the_next_activation_intact() -> Result<()> {
