@@ -220,19 +220,15 @@ struct NvccCaps {
 }
 
 fn probe_nvcc_caps(nvcc: &Path) -> NvccCaps {
-    let codes = Command::new(nvcc)
-        .arg("--list-gpu-code")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
+    // --list-gpu-code omits family-specific targets. The help lists accepted values.
     let help = Command::new(nvcc)
         .arg("--help")
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
     NvccCaps {
-        has_sm100f: codes.lines().any(|l| l.trim() == "sm_100f"),
-        has_sm120f: codes.lines().any(|l| l.trim() == "sm_120f"),
+        has_sm100f: help.contains("'sm_100f'"),
+        has_sm120f: help.contains("'sm_120f'"),
         has_compress_size: help.contains("compress-mode"),
     }
 }
@@ -1136,6 +1132,12 @@ fn main() {
                         cmd.arg(format!("-gencode=arch=compute_{code_num},code=sm_{code_num}"));
                     } else {
                         cmd.arg(format!("-arch={arch_ref}"));
+                    }
+                    // Keep SM120's packed S2F6 conversion alongside the family fallback.
+                    if stem == "ck_convrot_fast" && caps.has_sm120f
+                        && (fatbin || matches!(arch_ref, "sm_120" | "sm_120f"))
+                    {
+                        cmd.arg("-gencode=arch=compute_120a,code=sm_120a");
                     }
                     if is_windows {
                         cmd.args([

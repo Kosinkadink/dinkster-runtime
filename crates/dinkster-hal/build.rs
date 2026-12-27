@@ -176,19 +176,15 @@ struct NvccCaps {
 }
 
 fn probe_nvcc_caps(nvcc: &Path) -> NvccCaps {
-    let codes = Command::new(nvcc)
-        .arg("--list-gpu-code")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
+    // --list-gpu-code omits family-specific targets. The help lists accepted values.
     let help = Command::new(nvcc)
         .arg("--help")
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default();
     NvccCaps {
-        has_sm100f: codes.lines().any(|l| l.trim() == "sm_100f"),
-        has_sm120f: codes.lines().any(|l| l.trim() == "sm_120f"),
+        has_sm100f: help.contains("'sm_100f'"),
+        has_sm120f: help.contains("'sm_120f'"),
         has_compress_size: help.contains("compress-mode"),
     }
 }
