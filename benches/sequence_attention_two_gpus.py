@@ -30,10 +30,12 @@ through host memory, which the sampler's dispatch reason says with a warning tha
 slow; each record keeps that as `through_host`, and a call that goes through host
 memory without the warning fails. A head split is refused there, and a refused call is
 recorded with its reason and is not a failure. On such a pair start with the smallest
-work, `--only flux1 --steps 2`, and read its step times before running a larger model. A split says what it ran for a method named without a schedule
-in the last dispatch reason of its call, which each record keeps as `named`: that the
-method ran, that exact attention replaced it and why, or how many calls did each. A
-Ring call that names the method and says none of these fails.
+work, `--only flux1 --steps 2`, and read its step times before running a larger model.
+
+A split says what it ran for a method named without a schedule in the last dispatch
+reason of its call, which each record keeps as `named`: that the method ran, that exact
+attention replaced it and why, or how many calls did each. A Ring call that names the
+method and says none of these fails.
 
     CUDA_VISIBLE_DEVICES=<a>,<b> python sequence_attention_two_gpus.py \
         --models ~/Models --conditioning <dir> --only minimax_h3 --out attention.json
