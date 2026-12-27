@@ -2947,6 +2947,11 @@ mod tests {
         let says = file_cache::on_disk(other.as_raw_fd(), &(0..len));
         unsafe { posix_fadvise(other.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
         let gives_up = says && cached(&other) < all;
+        // A file the system counts no cached page of is one it says nothing of: a file
+        // system layered over another shows none of the pages of the file underneath.
+        if cached(&other) == 0 {
+            assert!(!file_cache::on_disk(other.as_raw_fd(), &(0..len)));
+        }
         std::fs::rename(&other_path, &path).unwrap();
 
         // Brings every page into the cache and into this process.
@@ -4293,10 +4298,15 @@ mod file_cache {
         usize::try_from(unsafe { sysconf(SC_PAGESIZE) }).ok().filter(|&page| page > 0)
     }
 
-    /// Whether every page the cache holds of `pages` of the file is on the disk as it is
-    /// in memory. False where the system does not say: before Linux 6.5, where the call
-    /// is not let through, for a file that is another user's and not this one's to write,
-    /// and on a system `SYS_CACHESTAT` is not known for.
+    /// Whether the cache holds pages of `pages` of the file and every one it holds is on
+    /// the disk as it is in memory. False where the system does not say: before Linux
+    /// 6.5, where the call is not let through, for a file that is another user's and not
+    /// this one's to write, and on a system `SYS_CACHESTAT` is not known for.
+    ///
+    /// False also where the system reports no page at all. Nothing is then to be given
+    /// up, or the handle does not show the file's cache: on a file system layered over
+    /// another, as a container's own files are on overlayfs, the pages belong to the file
+    /// underneath, and before Linux 7.5 the system counts none of them, dirty or not.
     pub(super) fn on_disk(fd: i32, pages: &Range<usize>) -> bool {
         if SYS_CACHESTAT == 0 {
             return false;
@@ -4308,7 +4318,7 @@ mod file_cache {
         let rc = unsafe {
             syscall(SYS_CACHESTAT, fd, &range as *const CachestatRange, &mut stat as *mut Cachestat, flags)
         };
-        rc == 0 && stat.dirty == 0 && stat.writeback == 0
+        rc == 0 && stat.cached > 0 && stat.dirty == 0 && stat.writeback == 0
     }
 
     pub(super) fn release(used: &std::sync::Arc<MappingUse>, ranges: &[Range<usize>]) {

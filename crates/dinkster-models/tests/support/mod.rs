@@ -110,11 +110,12 @@ pub fn write_wan_header(name: &str, width: usize) -> PathBuf {
     wan(width, LATENT_CHANNELS, 4 * width, 1, &[]).write(name, false)
 }
 
-/// `write_wan_header` of the tiny width with its matrices stored as FP8. Without
+/// The header of a one-block Wan of `width` that reads `reads` channels, with its
+/// matrices stored as FP8, and a hole for its weights: 0.4 GB for the widest. Without
 /// `input_scales` each layer rounds its activations on a scale it takes from the rows of
 /// a call; with them, on the scale the checkpoint stores for the layer.
-pub fn write_fp8_wan_header(name: &str, input_scales: bool) -> PathBuf {
-    let mut tensors = wan(DIM, LATENT_CHANNELS, 512, 1, &[]);
+pub fn write_fp8_wan_header(name: &str, width: usize, reads: usize, input_scales: bool) -> PathBuf {
+    let mut tensors = wan(width, reads, 4 * width, 1, &[]);
     tensors.1 = true;
     let matrices: Vec<_> =
         tensors.0.iter().filter(|(_, shape)| shape.len() == 2).map(|(name, _)| name.clone()).collect();
@@ -160,6 +161,16 @@ fn wan(dim: usize, reads: usize, ffn: usize, blocks: usize, extra: &[&str]) -> T
 /// of 2 by 2, two double blocks and two single blocks. Two heads make about 7 million
 /// weights and six about 60 million.
 pub fn write_tiny_flux(name: &str, heads: usize) -> PathBuf {
+    flux(heads).write(name, true)
+}
+
+/// The header of `write_tiny_flux` with two heads and its matrices stored as FP8 without
+/// activation scales, and a hole for its weights.
+pub fn write_fp8_flux_header(name: &str) -> PathBuf {
+    Tensors(flux(HEADS).0, true).write(name, false)
+}
+
+fn flux(heads: usize) -> Tensors {
     const TIMESTEP: usize = 256;
     let dim = heads * 128;
     let mlp = 4 * dim;
@@ -192,12 +203,22 @@ pub fn write_tiny_flux(name: &str, heads: usize) -> PathBuf {
     }
     tensors.linear("final_layer.adaLN_modulation.1", 2 * dim, dim);
     tensors.linear("final_layer.linear", PATCH, dim);
-    tensors.write(name, true)
+    tensors
 }
 
 /// Writes a Qwen-Image transformer of two blocks with `heads` attention heads of 128 and
 /// patches of 2 by 2. Six heads make about 45 million weights.
 pub fn write_tiny_qwen_image(name: &str, heads: usize) -> PathBuf {
+    qwen_image(heads).write(name, true)
+}
+
+/// The header of `write_tiny_qwen_image` with two heads and its matrices stored as FP8
+/// without activation scales, and a hole for its weights.
+pub fn write_fp8_qwen_image_header(name: &str) -> PathBuf {
+    Tensors(qwen_image(HEADS).0, true).write(name, false)
+}
+
+fn qwen_image(heads: usize) -> Tensors {
     let dim = heads * 128;
     let mut tensors = Tensors::default();
     tensors.linear("img_in", dim, PATCH);
@@ -223,7 +244,7 @@ pub fn write_tiny_qwen_image(name: &str, heads: usize) -> PathBuf {
     }
     tensors.linear("norm_out.linear", 2 * dim, dim);
     tensors.linear("proj_out", PATCH, dim);
-    tensors.write(name, true)
+    tensors
 }
 
 /// Values that differ from one element to the next in every direction.
@@ -259,7 +280,8 @@ pub fn rank_device() -> Result<Arc<CudaBackend>> {
 }
 
 /// What the ranks on `backends` exchange the attention of `tokens` tokens and `heads`
-/// heads through.
+/// heads through: host memory where `config` asks for that, as ranks without a direct
+/// link do.
 pub fn clique(
     backends: Vec<Arc<CudaBackend>>,
     config: Usp2dConfig,
@@ -267,7 +289,10 @@ pub fn clique(
     heads: usize,
 ) -> Result<Arc<MultiGpuCommClique>> {
     let bytes = config.required_large_cap_bytes(1, tokens, heads, heads, 128);
-    MultiGpuCommClique::new(backends, 16384, bytes)
+    match config.through_host {
+        true => MultiGpuCommClique::through_host_memory(backends, 16384, bytes),
+        false => MultiGpuCommClique::new(backends, 16384, bytes),
+    }
 }
 
 /// Heads of a model whose text and image tokens `uneven_shares_match_one_rank` divides:
@@ -303,9 +328,7 @@ pub fn uneven_shares_match_one_rank(
         let latent = values(shape.c * shape.h * shape.w, 3);
         let whole = predict(None, &latent, shape, &cond)?;
         assert!(whole.iter().all(|value| value.is_finite()));
-        let mut run = |heads: usize, ring: usize, fp8: bool| {
-            predict(Some(Usp2dConfig::new(heads, ring, fp8)?), &latent, shape, &cond)
-        };
+        let mut at = |config: Usp2dConfig| predict(Some(config), &latent, shape, &cond);
         let case = |heads: usize, ring: usize| {
             format!("{text} text tokens and a latent of {height} by {width} on {heads} by {ring} ranks")
         };
@@ -316,18 +339,24 @@ pub fn uneven_shares_match_one_rank(
         // one recorded.
         for heads in [2, 3] {
             for pass in ["first", "second"] {
-                assert_eq!(run(heads, 1, false)?, whole, "{}, {pass} pass", case(heads, 1));
+                let split = at(Usp2dConfig::new(heads, 1, false)?)?;
+                assert_eq!(split, whole, "{}, {pass} pass", case(heads, 1));
             }
         }
         // Ring joins the parts of each sum in another order, and FP8 rounds what it
         // sends to three bits. One BF16 step at the largest value is 0.0044 of it: Ring
         // lands within 0.011 of one rank on an RTX 4070 Ti and FP8 within 0.036.
         for (heads, ring) in [(1, 2), (1, 3), (1, 4), (2, 2), (2, 1), (3, 1)] {
-            let exact = run(heads, ring, false)?;
+            let exact = at(Usp2dConfig::new(heads, ring, false)?)?;
             assert!(difference(&exact, &whole) < 0.02, "{}", case(heads, ring));
-            let packed = run(heads, ring, true)?;
+            let packed = at(Usp2dConfig::new(heads, ring, true)?)?;
             assert!(difference(&packed, &whole) < 0.05, "{} with FP8", case(heads, ring));
             assert_ne!(packed, exact, "FP8 transfers left the prediction as it was");
+            // Ring alone passes the same keys and values through host memory when asked.
+            if heads == 1 {
+                let hosted = at(Usp2dConfig::new(1, ring, false)?.through_host_memory()?)?;
+                assert_eq!(hosted, exact, "{} through host memory", case(heads, ring));
+            }
         }
     }
 

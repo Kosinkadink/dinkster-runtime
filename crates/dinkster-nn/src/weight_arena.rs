@@ -314,8 +314,10 @@ pub(crate) struct WeightArena {
     streamed: Vec<usize>,
     /// Each streamed block's index in `streamed`.
     stream_idx: Vec<usize>,
-    /// Present while `streamed` is not empty and the arena is not parked.
+    /// Backs the tails during a pass. A managed arena can shed weights between
+    /// grants but cannot allocate a new ring until the next grant.
     ring: Option<VmmRing>,
+    ring_deferred: bool,
     /// Start of each tail in the ring, counted from `0` at the start of a pass and not
     /// wrapped; a multiple of the page size.
     ring_pos: Vec<usize>,
@@ -657,6 +659,7 @@ impl WeightArena {
             active_host_guard: None,
             pass_backend: Weak::new(),
             ring: None,
+            ring_deferred: false,
             next_copy: 0,
             wait_cursor: 0,
             pass_open: false,
@@ -2674,6 +2677,11 @@ impl WeightArena {
         }
         self.tails_follow_prefixes();
         self.backend.pool().invalidate_pressure_poll(&self.backend);
+        self.invalidate_unmapped_merges();
+        unplaced
+    }
+
+    fn invalidate_unmapped_merges(&mut self) {
         // A merge made on the device left with the bytes it was made in.
         if let Some((_, _, _, oa)) = self
             .static_lora
@@ -2688,7 +2696,6 @@ impl WeightArena {
                 }
             }
         }
-        unplaced
     }
 
     #[inline]
@@ -2930,6 +2937,7 @@ impl WeightArena {
         if self.parked && self.held_bytes() != 0 {
             self.discard_failed_placement()?;
         }
+        self.remake_lost_merges()?;
         let total = self.total_bytes();
         let plan = self.plan(total)?;
         if let Err(unplaced) = self.apply(plan, total) {
@@ -2952,6 +2960,7 @@ impl WeightArena {
     fn clear_ring(&mut self) {
         self.range.unmap_ring_pages();
         self.ring = None;
+        self.ring_deferred = false;
         if let Some(op) = self.by_op.take() {
             for at in op.kept_spans {
                 self.range.unmap(at);
@@ -3319,14 +3328,36 @@ impl WeightArena {
     /// next needs them, and the others stay where they are. Returns 0 with nothing changed
     /// when that cannot be done.
     fn shrink_in_place(&mut self, bytes: usize) -> Result<usize> {
-        if self.by_op.is_some() || self.static_lora.is_some() || !self.host.can_park_without_copy()
-        {
+        if self.by_op.is_some() || self.restore_pending() || !self.host.can_park_without_copy() {
             return Ok(0);
         }
         let held = self.held_bytes();
         let target = held.saturating_sub(bytes).max(self.min_bytes());
         if target >= held {
             return Ok(0);
+        }
+        // Between grants a new ring cannot be mapped. With adapters a refit can
+        // also read base weights or use merge scratch checked out by the asker.
+        // Only drop mappings here; let the next placement rebuild the ring.
+        if self.has_merged_adapters()
+            || (self.backend.is_managed() && !self.backend.has_live_grant())
+        {
+            self.clear_ring();
+            for i in (0..self.prefix.len()).rev() {
+                if self.held_bytes() <= target {
+                    break;
+                }
+                self.unmap_prefix(i, 0);
+            }
+            // A site crossing an existing prefix must still restore that prefix
+            // before merging with a freshly loaded tail.
+            self.tails_follow_prefixes();
+            self.invalidate_unmapped_merges();
+            self.ring_deferred = true;
+            self.publish_gpu_resident_prefixes();
+            self.backend.pool().invalidate_pressure_poll(&self.backend);
+            self.timing.warmed = false;
+            return Ok(held.saturating_sub(self.held_bytes()));
         }
         let Some(plan) = self.plan_without_reads(target) else {
             return Ok(0);
@@ -3337,10 +3368,10 @@ impl WeightArena {
                 return Err(unplaced.error);
             }
             // A refused partial placement has no host copy to put back.
-            self.backend.sync_all()?;
-            self.release_all();
-        } else {
-            self.backend.sync_dma()?;
+            self.discard_failed_placement()?;
+        } else if let Err(error) = self.backend.sync_dma() {
+            self.parked = true;
+            return Err(error);
         }
         self.staged.get_mut().unwrap().take();
         Ok(held.saturating_sub(self.held_bytes()))
@@ -3831,6 +3862,10 @@ impl WeightArena {
     pub(crate) fn begin_pass_on(&mut self, pass_backend: &Arc<CudaBackend>) -> Result<()> {
         if self.parked {
             bail!("cannot begin pass on a parked weight arena");
+        }
+        if self.ring_deferred {
+            // A normal growth or shrink before the pass already rebuilds the ring.
+            self.refit(self.held_bytes().max(self.min_bytes()))?;
         }
         if dinkster_hal::multigpu::in_rank_pass() {
             // A rank lets go of no buffer once the ranks have met, which is no earlier

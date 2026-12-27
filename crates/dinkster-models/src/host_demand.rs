@@ -216,17 +216,17 @@ impl WeightSpec {
     /// `demand`, with the traits of the diffusion model the weights sample with, or
     /// `None` for weights that do not sample. Both are read from one opening of the
     /// checkpoint: Flux, Qwen-Image and Wan state the attention heads of their sequence
-    /// splits there, and each of the four whether its split ranks round by the rows
-    /// they hold.
+    /// splits there, and each of the four what its split does if its ranks round by
+    /// the rows they hold.
     pub fn planned(
         &self,
         schedule: Option<SampleSchedule>,
     ) -> Result<(HostDemand, Option<SamplingTraits>)> {
-        let (mut sequence_heads, mut rounds_by_share) = (None, false);
+        let (mut sequence_heads, mut share_rounding) = (None, None);
         let demand = match self {
             Self::H3Diffusion { path, adapters, controls, windowed } => {
                 let (mut demand, by_share) = MiniMaxH3Model::host_demand(path, adapters, schedule)?;
-                rounds_by_share = by_share;
+                share_rounding = by_share;
                 // The sampler copies the hint of every control once. A rank keeps the rows
                 // of every control, and one buffer that the largest hint crop or
                 // modulation fits in.
@@ -285,7 +285,7 @@ impl WeightSpec {
             }
             Self::Flux1Diffusion { path } => {
                 let ((total, streamed, largest), heads, by_share) = FluxEngine::host_plan(path)?;
-                (sequence_heads, rounds_by_share) = (Some(heads), by_share);
+                (sequence_heads, share_rounding) = (Some(heads), by_share);
                 HostDemand {
                     total,
                     streamed,
@@ -296,12 +296,12 @@ impl WeightSpec {
             Self::QwenImageDiffusion { path } => {
                 let ((total, streamed, largest), heads, by_share) =
                     QwenImageEngine::host_plan(path)?;
-                (sequence_heads, rounds_by_share) = (Some(heads), by_share);
+                (sequence_heads, share_rounding) = (Some(heads), by_share);
                 HostDemand { total, streamed, largest, ..Default::default() }
             }
             Self::WanDiffusion { path } => {
                 let ((total, streamed, largest), heads, by_share) = WanEngine::host_plan(path)?;
-                (sequence_heads, rounds_by_share) = (heads, by_share);
+                (sequence_heads, share_rounding) = (heads, by_share);
                 HostDemand { total, streamed, largest, ..Default::default() }
             }
             Self::WanVideoDecoder { path, latent } => {
@@ -326,7 +326,7 @@ impl WeightSpec {
             }
             _ => return Ok((demand, None)),
         };
-        let traits = SamplingTraits { family, media, sequence_heads, rounds_by_share, controlled };
+        let traits = SamplingTraits { family, media, sequence_heads, share_rounding, controlled };
         Ok((demand, Some(traits)))
     }
 }
@@ -337,9 +337,9 @@ pub struct SamplingTraits {
     pub media: FamilyMediaDescriptor,
     /// Attention heads the model's sequence split divides among ranks, if it has one.
     pub sequence_heads: Option<usize>,
-    /// The ranks of a sequence split would round by the rows each holds
-    /// (`dinkster_nn::rounds_activations_by_call`), so the checkpoint gets none.
-    pub rounds_by_share: bool,
+    /// What the checkpoint gets of a sequence split when its ranks would round by the
+    /// rows each holds, and `None` when they would not.
+    pub share_rounding: Option<crate::unified::ShareRounding>,
     /// The call attaches controls to the model.
     pub controlled: bool,
 }

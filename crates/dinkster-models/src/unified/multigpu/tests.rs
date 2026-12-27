@@ -7,7 +7,7 @@ fn request(requested: &str, heads: Option<usize>, cfg: f32) -> RankRequest<'stat
     RankRequest {
         requested: SamplingStrategy::parse(requested).unwrap(),
         sequence_heads: heads,
-        rounds_by_share: false,
+        share_rounding: None,
         steps: 3,
         cfg,
         has_negative: true,
@@ -164,14 +164,21 @@ fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
     let hosted = |place| {
         format!(
             "GPU {place} has no usable direct link to the GPUs before it, so every GPU of \
-             Ring passes keys and values through host memory"
+             Ring passes keys and values through host memory. Warning: this is slower than a \
+             direct link and may be slower than one GPU"
         )
     };
     assert_eq!(chosen(&request("require:ring", H3_HEADS, 2.0), 4, unlinked), ("ring", 4, hosted(1)));
     assert_eq!(chosen(&request("require:ring_fp8", H3_HEADS, 1.0), 2, |_, _| false), ("ring_fp8", 2, hosted(1)));
     let partly = select_ranks(&request("require:ring", H3_HEADS, 1.0), 4, None, one_way).unwrap();
     assert_eq!((partly.devices.len(), partly.through_host), (4, Some(3)));
+    assert_eq!(partly.mode, MultiGpuDiffusionMode::Ring { fp8: false, through_host: true });
     assert_eq!(chosen(&request("require:ring", H3_HEADS, 1.0), 4, all), ("ring", 4, String::new()));
+    // Linked devices, and every preference, exchange over their links.
+    for (strategy, access) in [("require:ring", true), ("ring", true), ("ring", false)] {
+        let linked = select_ranks(&request(strategy, H3_HEADS, 1.0), 2, None, |_, _| access).unwrap();
+        assert_ne!(linked.mode, MultiGpuDiffusionMode::Ring { fp8: false, through_host: true }, "{strategy}");
+    }
     let granted = RankBudgets { granted: &[0, 40, 90], whole: 100 };
     let some = select_ranks(&request("require:ring", H3_HEADS, 1.0), 3, Some(granted), |_, _| false).unwrap();
     assert_eq!((some.devices.clone(), some.through_host), (vec![1, 2], Some(2)));
@@ -185,20 +192,52 @@ fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
     // A checkpoint whose ranks would each round on a scale of their own gets no sequence
     // split, whatever the devices: a preference runs what the sample otherwise would and
     // says why, and a requirement fails. Its other splits are as any checkpoint's.
-    let rounding = |split, cfg| RankRequest { rounds_by_share: true, ..request(split, H3_HEADS, cfg) };
+    let rounding = |kind, split, cfg| RankRequest {
+        share_rounding: Some(kind),
+        ..request(split, H3_HEADS, cfg)
+    };
+    let refused = |split, cfg| rounding(ShareRounding::Refused, split, cfg);
     let rounds = "this checkpoint's FP8 layers round activations by the tokens a GPU holds, \
                   which a sequence split would change";
     assert_eq!(
-        chosen(&rounding("sequence", 1.0), 2, all),
+        chosen(&refused("sequence", 1.0), 2, all),
         ("single", 1, format!("{rounds}; each step needs one prediction"))
     );
     assert_eq!(
-        chosen(&rounding("ring", 2.0), 4, unlinked),
+        chosen(&refused("ring", 2.0), 4, unlinked),
         ("guidance", 2, format!("{rounds}; split CFG uses two GPUs"))
     );
-    let required = select_ranks(&rounding("require:sequence", 1.0), 2, None, all).unwrap_err();
+    let required = select_ranks(&refused("require:sequence", 1.0), 2, None, all).unwrap_err();
     assert_eq!(required.to_string(), format!("Cannot run required GPU strategy sequence: {rounds}"));
-    assert_eq!(chosen(&rounding("guidance", 2.0), 2, all), ("guidance", 2, String::new()));
+    assert_eq!(chosen(&refused("guidance", 2.0), 2, all), ("guidance", 2, String::new()));
+
+    // A model whose head split is known from decoded samples runs it on request, preferred
+    // or required, and says what the ranks do, beside whatever limits the devices. Ring
+    // is refused it as above, and nothing is said of a split that is not a sequence split.
+    let shown = |split, cfg| rounding(ShareRounding::HeadSplitReported, split, cfg);
+    let notice = "each GPU scales this checkpoint's FP8 activations by the tokens it holds, \
+                  so the output can differ from the one-GPU output, most at few steps";
+    assert_eq!(chosen(&shown("sequence", 1.0), 2, all), ("sequence", 2, notice.into()));
+    assert_eq!(chosen(&shown("require:sequence", 1.0), 2, all), ("sequence", 2, notice.into()));
+    assert_eq!(
+        chosen(&shown("sequence", 1.0), 3, all),
+        ("sequence", 2, format!("56 attention heads do not divide among 3 GPUs; {notice}"))
+    );
+    assert_eq!(
+        chosen(&shown("ring", 1.0), 2, all),
+        ("single", 1, format!("{rounds}; each step needs one prediction"))
+    );
+    let required = select_ranks(&shown("require:ring", 1.0), 2, None, all).unwrap_err();
+    assert_eq!(required.to_string(), format!("Cannot run required GPU strategy ring: {rounds}"));
+    // Host memory is no way around the rounding: without links it is refused the same.
+    let required = select_ranks(&shown("require:ring", 1.0), 2, None, unlinked).unwrap_err();
+    assert_eq!(required.to_string(), format!("Cannot run required GPU strategy ring: {rounds}"));
+    assert_eq!(
+        chosen(&shown("sequence", 1.0), 2, unlinked),
+        ("single", 1, "GPU 1 has no usable direct link to the GPUs before it; each step needs one prediction".into())
+    );
+    assert_eq!(chosen(&shown("guidance", 2.0), 2, all), ("guidance", 2, String::new()));
+    assert_eq!(chosen(&shown("auto", 2.0), 2, all), ("guidance", 2, String::new()));
 
     let controlled = RankRequest { controlled: true, ..request("ring", H3_HEADS, 2.0) };
     assert_eq!(
@@ -399,7 +438,9 @@ struct Rank {
     preparations: usize,
     start: usize,
     active: bool,
-    mesh: Option<(usize, usize, bool)>,
+    /// The head and ring degrees of its last sequence split, whether keys and values
+    /// went as FP8, and whether through host memory.
+    mesh: Option<(usize, usize, bool, bool)>,
     backing: HostWeights,
     /// What the rank states of its host weights as a port. `None` states nothing.
     states: Option<fn(&Rank) -> Declared<HostWeights>>,
@@ -628,7 +669,7 @@ impl DiffusionModel for Rank {
         aud_t: usize,
         _: &[&DiffusionConditioning],
     ) -> Result<Box<SequenceVelocity<'a>>> {
-        self.mesh = Some((config.ulysses_degree, config.ring_degree, config.p2p_fp8));
+        self.mesh = Some((config.ulysses_degree, config.ring_degree, config.p2p_fp8, config.through_host));
         let [peer] = peers else {
             bail!("expected two ranks")
         };
@@ -835,7 +876,7 @@ fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
         adapters: Vec::new(),
         family_kind: DiffusionFamilyKind::Flux1,
         sequence_heads: None,
-        rounds_by_share: false,
+        share_rounding: None,
         media_desc: FamilyMediaDescriptor::flux_mmdit(),
         in_channels: 2,
         out_channels: 2,
@@ -1093,10 +1134,10 @@ fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> 
     assert!(!reference.active && !first.active && !second.active);
     assert_eq!(first.calls, reference.calls);
     assert_eq!(second.calls, reference.calls);
-    assert_eq!(first.mesh, Some((2, 1, false)));
+    assert_eq!(first.mesh, Some((2, 1, false, false)));
     for (name, fp8) in [("ring", false), ("ring_fp8", true)] {
         run(&mut [&mut first, &mut second], MultiGpuDiffusionMode::parse(name)?)?;
-        assert_eq!(first.mesh, Some((1, 2, fp8)));
+        assert_eq!(first.mesh, Some((1, 2, fp8, false)));
     }
     // Borrowed models have no engine that gives them their other blocks back.
     let refused = run(&mut [&mut first, &mut second], MultiGpuDiffusionMode::Blocks).err();
@@ -1385,13 +1426,20 @@ fn a_sequence_split_tells_a_sample_what_it_ran_for_the_method_the_sample_names()
         Ok(told)
     };
     let ring = "2 ring: GPU 1 has no usable direct link to the GPUs before it, so every GPU of Ring \
-                passes keys and values through host memory";
+                passes keys and values through host memory. Warning: this is slower than a direct \
+                link and may be slower than one GPU";
     // Exact attention by request says nothing more.
     assert_eq!(told(Method::AutoExact, 0)?, [ring]);
     assert_eq!(told(Method::CkInt8, 0)?, [ring.to_string(), format!("{ring}; ck_int8 attention ran in ring")]);
     let short = "ck_int8 attention gave way to exact attention in ring: Sequence is below the \
                  quantized attention threshold";
     assert_eq!(told(Method::CkInt8, 1 << 20)?, [ring.to_string(), format!("{ring}; {short}")]);
+    // The ranks were told to pass keys and values through host memory.
+    let mesh = group.workgroup.with_ranks(|ranks| {
+        let model: &mut dyn std::any::Any = &mut *ranks[0].model;
+        Ok(model.downcast_mut::<Rank>().unwrap().mesh)
+    })?;
+    assert_eq!(mesh, Some((1, 2, false, true)));
     Ok(())
 }
 

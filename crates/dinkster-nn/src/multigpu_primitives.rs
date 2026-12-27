@@ -1129,9 +1129,10 @@ pub struct Usp2dConfig {
     pub ulysses_degree: usize,
     pub ring_degree: usize,
     pub p2p_fp8: bool,
-    /// Ring among ranks without peer access: each rank keeps the keys and values it
-    /// attends over on its own device and passes them on through host memory. Set by
-    /// `for_clique`.
+    /// Ring among ranks without a direct link: each rank keeps the keys and values it
+    /// attends over on its own device and passes them on through host memory, with one
+    /// copy out and one in at each ring step. Much slower than a direct link, so it runs
+    /// only where it is asked for (`through_host_memory`).
     pub through_host: bool,
 }
 
@@ -1151,14 +1152,39 @@ impl Usp2dConfig {
         })
     }
 
-    /// The configuration for ranks that exchange through `clique`. Ring alone needs
-    /// nothing of a link but that one rank's keys and values reach the next, so without
-    /// peer access it moves them through host memory. A head split writes from a kernel
-    /// into every peer's memory and keeps the group's own buffers.
-    pub fn for_clique(mut self, clique: &MultiGpuCommClique) -> Self {
-        self.through_host =
-            self.ring_degree > 1 && self.ulysses_degree == 1 && !clique.has_direct_p2p();
-        self
+    /// Ring that passes keys and values from one rank to the next through host memory,
+    /// for ranks without a direct link. Only Ring alone can: all it needs of a link is
+    /// that one rank's keys and values reach the next. A head split writes from a kernel
+    /// into every peer's memory.
+    pub fn through_host_memory(mut self) -> Result<Self> {
+        if self.ring_degree < 2 || self.ulysses_degree != 1 {
+            bail!("Only Ring alone passes keys and values through host memory");
+        }
+        self.through_host = true;
+        Ok(self)
+    }
+
+    /// Refuses ranks that cannot exchange through `clique` as this configuration says.
+    /// Ranks without a direct link run nothing but a Ring that was asked to go through
+    /// host memory: their shared buffers lie in host memory, which attention kernels
+    /// would read and write across the bus, row by row.
+    pub fn ensure_runs_in(&self, clique: &MultiGpuCommClique) -> Result<()> {
+        match (clique.has_direct_p2p(), self.through_host) {
+            (true, false) | (false, true) => Ok(()),
+            (true, true) => bail!(
+                "Ring was asked to pass keys and values through host memory, but its GPUs \
+                 exchange over direct links"
+            ),
+            (false, false) if self.ulysses_degree > 1 => bail!(
+                "The GPUs of this sequence split have no direct link to each other, and a \
+                 head split needs one"
+            ),
+            (false, false) => bail!(
+                "The GPUs of this sequence split have no direct link to each other. Ring \
+                 runs without one only when it is asked to pass keys and values through \
+                 host memory, which is much slower"
+            ),
+        }
     }
 
     #[inline]
@@ -1340,6 +1366,8 @@ pub struct Usp2dAttentionContext<'a> {
     pub u_attn_bf16: *mut c_void,
     /// The first of the four slots of `Usp2dScratchLayout::off_kv_local`.
     kv_local: Option<(*mut u8, usize)>,
+    /// Whether the rank waits on the host for each meeting. See `met`.
+    waits_for_meetings: bool,
     ring_events: Option<(GpuEvent, GpuEvent)>,
     /// The tokens at the start of each rank's share that are of the first of two
     /// streams, when keys are handed over in the order of the streams.
@@ -1364,15 +1392,15 @@ impl<'a> Usp2dAttentionContext<'a> {
             );
         }
         let slot_cap_bytes = (clique.large_cap_bytes() / cfg.peer_slots()) & !255;
-        if cfg != cfg.for_clique(clique) {
-            bail!(
-                "A sequence exchange was configured for another group of ranks than the one it \
-                 runs in (Usp2dConfig::for_clique)"
-            );
-        }
+        cfg.ensure_runs_in(clique)?;
         if cfg.through_host && layout.kv_slot_bytes == 0 {
             bail!("Ring through host memory was given scratch planned without its key and value slots");
         }
+        // Ring queues work behind events, and ranks whose work the driver runs through
+        // the same queues must not queue past a meeting. See `met`.
+        let devices: Vec<usize> = clique.backends().iter().map(|backend| backend.device_ordinal()).collect();
+        let share_a_device = (1..devices.len()).any(|rank| devices[..rank].contains(&devices[rank]));
+        let waits_for_meetings = cfg.ring_degree > 1 && (cfg.through_host || share_a_device);
         let ring_events = if cfg.ring_degree > 1 {
             Some((
                 GpuEvent::new_on(lane_backend)?,
@@ -1397,6 +1425,7 @@ impl<'a> Usp2dAttentionContext<'a> {
                 kv_local: cfg
                     .through_host
                     .then(|| (ws_base.add(layout.off_kv_local), layout.kv_slot_bytes)),
+                waits_for_meetings,
                 ring_events,
                 prefixes: None,
             })
@@ -1452,6 +1481,30 @@ impl<'a> Usp2dAttentionContext<'a> {
             Some((slots, bytes)) => unsafe { slots.add((region_idx - 1) * bytes).cast() },
             None => self.peer_region(self.rank, region_idx),
         }
+    }
+
+    /// Called once this rank has queued a meeting. A rank of a Ring that passes keys and
+    /// values through host memory, or that shares its device with another rank, waits
+    /// here, on the host, until the meeting has happened, so that nothing it queues
+    /// afterwards waits for a peer.
+    ///
+    /// The driver runs work that waits for another stream's event through a few queues
+    /// that every stream of a device shares: four for copies to host memory, four for
+    /// copies from it, eight for kernels and copies within the device. Work that waits
+    /// in a queue holds back all work behind it, whichever stream that is from
+    /// (`benches/streams_behind_event.cu`). Each step of a Ring queues its transfer of
+    /// keys and values behind an event. A rank that queued its whole pass ahead would
+    /// leave a later step's transfer waiting for a meeting. A peer whose transfer for
+    /// the current step came behind that one could not finish the step, the meeting
+    /// would never happen, and no rank would move.
+    ///
+    /// Ranks on devices of their own that exchange over direct links queue ahead.
+    /// Whether devices share these queues is not measured.
+    fn met(&self) -> Result<()> {
+        if self.waits_for_meetings {
+            self.lane_backend.sync_compute()?;
+        }
+        Ok(())
     }
 }
 
@@ -1648,6 +1701,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             world_size as i32,
             stream,
         );
+        uc.met()?;
         if uc.cfg.p2p_fp8 {
             dk_p2p_unpack_fp8_to_bf16_checked(
                 uc.peer_region(uc.rank, 7),
@@ -1662,6 +1716,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             );
             // Ring receives reuse region 7 after all ranks unpack their values.
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            uc.met()?;
         }
         (
             uc.peer_region(uc.rank, 0) as *const c_void,
@@ -1696,6 +1751,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             stream,
         );
         dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+        uc.met()?;
         (q, q_stride_b, q_stride_s)
     };
 
@@ -1973,6 +2029,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                     world_size as i32,
                     stream,
                 );
+                uc.met()?;
                 if uc.kv_local.is_some() && !uc.cfg.p2p_fp8 {
                     // What the rank before sent has arrived in host memory: bring it
                     // onto this device before the next step attends over it.
@@ -2025,6 +2082,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                             world_size as i32,
                             stream,
                         );
+                        uc.met()?;
                     }
                 }
             }
@@ -2054,6 +2112,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                 stream,
             );
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            uc.met()?;
             let my_out = uc.peer_region(uc.rank, out_slot);
             if out != my_out {
                 dk_copy_2d_strided_bf16(
@@ -2082,6 +2141,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                 stream,
             );
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            uc.met()?;
             dk_p2p_unpack_fp8_to_bf16_checked(
                 uc.peer_region(uc.rank, 5),
                 out,
@@ -2095,6 +2155,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             );
             // Finish reading the output before peers reuse the workspace.
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            uc.met()?;
         }
     }
     Ok(())
@@ -2313,7 +2374,7 @@ pub fn run_sequence_ranks<L: Send, T: Send>(
     lanes: impl IntoIterator<Item = L>,
     run: impl Fn(SequenceRank<'_>, L) -> Result<T> + Sync,
 ) -> Result<Vec<Result<T>>> {
-    let config = config.for_clique(clique);
+    config.ensure_runs_in(clique)?;
     let exchange = if config.ring_degree > 1 { "ring" } else { "ulysses" };
     let calls = attention.calls(clique, config, tokens);
     let attention_step =

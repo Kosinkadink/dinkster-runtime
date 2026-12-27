@@ -2065,7 +2065,10 @@ pub fn sample_diffusion_model_dual_f32(
 /// tokens, and the other sequence split divides the heads.
 pub fn sequence_config(mode: MultiGpuDiffusionMode, ranks: usize) -> Result<dinkster_nn::Usp2dConfig> {
     match mode {
-        MultiGpuDiffusionMode::Ring { fp8 } => dinkster_nn::Usp2dConfig::new(1, ranks, fp8),
+        MultiGpuDiffusionMode::Ring { fp8, through_host } => {
+            let config = dinkster_nn::Usp2dConfig::new(1, ranks, fp8)?;
+            if through_host { config.through_host_memory() } else { Ok(config) }
+        }
         _ => dinkster_nn::Usp2dConfig::new(ranks, 1, false),
     }
 }

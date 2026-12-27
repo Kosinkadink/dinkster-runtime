@@ -4778,6 +4778,7 @@ mod tests {
             (tile, capacity - 1, EpilogueMode::AddBeforeRound),
             (0, capacity, EpilogueMode::AddBeforeRound),
             (tile, capacity, EpilogueMode::AddBeforeRound),
+            (tile, capacity, EpilogueMode::AddResidual),
             (tile, capacity, EpilogueMode::SegmentedGate),
         ] {
             let gated = mode == EpilogueMode::SegmentedGate;
@@ -4800,6 +4801,7 @@ mod tests {
                 let expected = match mode {
                     EpilogueMode::None => bf16::from_f32(0.999 - 1.0),
                     EpilogueMode::AddBeforeRound => bf16::from_f32((0.999 - 1.0) + adapter.to_f32()),
+                    EpilogueMode::AddResidual => bf16::ZERO,
                     EpilogueMode::SegmentedGate if i % 2 == 0 => bf16::ZERO,
                     EpilogueMode::SegmentedGate => bf16::from_f32(2.0 * adapter.to_f32()),
                     _ => unreachable!(),
