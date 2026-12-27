@@ -1977,6 +1977,15 @@ pub fn sample_diffusion_model_dual_f32(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// How `ranks` ranks divide a sequence for the split `mode` names: Ring divides the
+/// tokens, and the other sequence split divides the heads.
+pub fn sequence_config(mode: MultiGpuDiffusionMode, ranks: usize) -> Result<dinkster_nn::Usp2dConfig> {
+    match mode {
+        MultiGpuDiffusionMode::Ring { fp8 } => dinkster_nn::Usp2dConfig::new(1, ranks, fp8),
+        _ => dinkster_nn::Usp2dConfig::new(ranks, 1, false),
+    }
+}
+
 fn sample_with_ranks(
     model: &mut dyn DiffusionModel,
     peers: &mut [&mut dyn DiffusionModel],
@@ -2395,11 +2404,7 @@ fn sample_with_ranks(
         let conditions: Vec<_> = std::iter::once(pos_cond)
             .chain(tagged_neg.as_ref())
             .collect();
-        let ranks = peers.len() + 1;
-        let config = match mode {
-            MultiGpuDiffusionMode::Ring { fp8 } => dinkster_nn::Usp2dConfig::new(1, ranks, fp8)?,
-            _ => dinkster_nn::Usp2dConfig::new(ranks, 1, false)?,
-        };
+        let config = sequence_config(mode, peers.len() + 1)?;
         model.sequence_velocity(peers, config, shape, eff_aud_t, &conditions)?
     } else {
         Box::new(|primary, secondary, sigma, cond| {

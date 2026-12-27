@@ -116,12 +116,6 @@ fn sequence_heads_of(st: &SafetensorsFile, pfx: &str) -> Result<Option<usize>> {
     Ok((!reads_across).then_some(dim / 128))
 }
 
-/// `WanEngine::sequence_heads` of the checkpoint at `ckpt_path`, without loading it.
-pub fn sequence_heads(ckpt_path: impl AsRef<Path>) -> Result<Option<usize>> {
-    let st = SafetensorsFile::open(ckpt_path.as_ref())?;
-    sequence_heads_of(&st, detect_wan_prefix(&st)?)
-}
-
 /// Whether the checkpoint is a Wan model that samples a video from its text alone, as
 /// Wan 2.1 T2V and Wan 2.2 TI2V 5B do: the latent it reads has the channels of the latent
 /// it predicts, and it has no module for an image, VACE, camera, audio or motion input.
@@ -617,12 +611,22 @@ impl WanEngine {
     /// Host bytes of the checkpoint's packed weights with none on a device, the part of
     /// them in the attention blocks, and the largest of those blocks.
     pub fn host_weight_capacity(path: &Path) -> Result<(usize, usize, usize)> {
+        Ok(Self::host_plan(path)?.0)
+    }
+
+    /// What is read of the checkpoint at `path` to plan a sample before it is loaded,
+    /// from one opening of it: `host_weight_capacity` and `sequence_heads`.
+    pub fn host_plan(path: &Path) -> Result<((usize, usize, usize), Option<usize>)> {
         let st = SafetensorsFile::open(path)?;
         let pfx = detect_wan_prefix(&st)?;
-        let (num_layers, vace_layers) = block_depths(&st, pfx)?;
-        let caps = block_capacities(&st, pfx, num_layers, vace_layers)?;
+        Ok((Self::capacity_of(&st, pfx)?, sequence_heads_of(&st, pfx)?))
+    }
+
+    fn capacity_of(st: &SafetensorsFile, pfx: &str) -> Result<(usize, usize, usize)> {
+        let (num_layers, vace_layers) = block_depths(st, pfx)?;
+        let caps = block_capacities(st, pfx, num_layers, vace_layers)?;
         let (total, streamed, largest) = crate::host_layout::decoder_capacity(&caps);
-        let stem = crate::stem_capacity(&st, pfx, STEM_HEAD_MODULES)?;
+        let stem = crate::stem_capacity(st, pfx, STEM_HEAD_MODULES)?;
         Ok((crate::host_layout::mapped_blocks(&[stem]) + total, streamed, largest))
     }
 
@@ -3998,12 +4002,7 @@ impl WanEngine {
         if tokens != rank.tokens {
             bail!("The ranks divide {} tokens and the latent has {tokens}", rank.tokens);
         }
-        if tokens < rank.config.world_size() {
-            bail!(
-                "A latent of {tokens} tokens cannot be divided among {} ranks",
-                rank.config.world_size()
-            );
-        }
+        rank.ensure_every_rank_holds_tokens()?;
         if !self.num_heads.is_multiple_of(rank.config.ulysses_degree) {
             bail!(
                 "{} attention heads do not divide among {} ranks",

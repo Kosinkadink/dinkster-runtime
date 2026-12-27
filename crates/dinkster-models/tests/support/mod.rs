@@ -36,16 +36,21 @@ impl Tensors {
 
     /// Writes the tensors to a new file in the system's temporary directory and returns
     /// its path. Values differ from weight to weight, so every token's prediction depends
-    /// on every other token's, and norm scales stay near one. `name` keeps the files of
-    /// tests that run beside each other apart.
-    fn write(&self, name: &str) -> PathBuf {
+    /// on every other token's, and norm scales stay near one. Without `values` the file
+    /// has the header alone and a hole where the weights would be, which costs no disk
+    /// and reads as zeros. `name` keeps the files of tests that run beside each other
+    /// apart.
+    fn write(&self, name: &str, values: bool) -> PathBuf {
         let mut header = String::from("{");
         let mut data = Vec::new();
+        let mut data_len = 0;
         let mut state = 0x2374_u32;
         for (name, shape) in &self.0 {
-            let start = data.len();
+            let start = data_len;
+            let count = shape.iter().product::<usize>();
+            data_len += count * 4;
             let scale = name.contains("norm") && !name.ends_with(".bias");
-            for _ in 0..shape.iter().product::<usize>() {
+            for _ in 0..if values { count } else { 0 } {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let noise = (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
                 let value = if scale { 1.0 + noise * 0.1 } else { noise * 0.2 };
@@ -54,8 +59,7 @@ impl Tensors {
             let shape = shape.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
             write!(
                 header,
-                r#""{name}":{{"dtype":"F32","shape":[{shape}],"data_offsets":[{start},{}]}},"#,
-                data.len()
+                r#""{name}":{{"dtype":"F32","shape":[{shape}],"data_offsets":[{start},{data_len}]}},"#
             )
             .unwrap();
         }
@@ -66,10 +70,12 @@ impl Tensors {
         }
         let mut file = (header.len() as u64).to_le_bytes().to_vec();
         file.extend_from_slice(header.as_bytes());
+        let whole = (file.len() + data_len) as u64;
         file.extend_from_slice(&data);
         let path = std::env::temp_dir()
             .join(format!("dinkster-tiny-{}-{name}.safetensors", std::process::id()));
         std::fs::write(&path, file).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(whole).unwrap();
         path
     }
 }
@@ -77,36 +83,45 @@ impl Tensors {
 /// Writes a Wan text-to-video transformer of about 2.5 million weights: patches of 1 by 2
 /// by 2 and three blocks. `extra` names tensors of one value to add.
 pub fn write_tiny_wan(name: &str, extra: &[&str]) -> PathBuf {
-    const FFN: usize = 512;
+    wan(DIM, 512, 3, extra).write(name, true)
+}
+
+/// Writes the header of a Wan text-to-video transformer of `width` and `blocks` blocks,
+/// as Wan 2.1 and 2.2 publish them, with a hole for its weights.
+pub fn write_wan_header(name: &str, width: usize, blocks: usize) -> PathBuf {
+    wan(width, 4 * width, blocks, &[]).write(name, false)
+}
+
+fn wan(dim: usize, ffn: usize, blocks: usize, extra: &[&str]) -> Tensors {
     let mut tensors = Tensors::default();
-    tensors.tensor("patch_embedding.weight", &[DIM, LATENT_CHANNELS, 1, 2, 2]);
-    tensors.tensor("patch_embedding.bias", &[DIM]);
-    tensors.linear("text_embedding.0", DIM, TEXT_DIM);
-    tensors.linear("text_embedding.2", DIM, DIM);
-    tensors.linear("time_embedding.0", DIM, 256);
-    tensors.linear("time_embedding.2", DIM, DIM);
-    tensors.linear("time_projection.1", 6 * DIM, DIM);
-    tensors.tensor("head.modulation", &[1, 2, DIM]);
-    tensors.linear("head.head", PATCH, DIM);
-    for block in 0..3 {
+    tensors.tensor("patch_embedding.weight", &[dim, LATENT_CHANNELS, 1, 2, 2]);
+    tensors.tensor("patch_embedding.bias", &[dim]);
+    tensors.linear("text_embedding.0", dim, TEXT_DIM);
+    tensors.linear("text_embedding.2", dim, dim);
+    tensors.linear("time_embedding.0", dim, 256);
+    tensors.linear("time_embedding.2", dim, dim);
+    tensors.linear("time_projection.1", 6 * dim, dim);
+    tensors.tensor("head.modulation", &[1, 2, dim]);
+    tensors.linear("head.head", PATCH, dim);
+    for block in 0..blocks {
         let block = format!("blocks.{block}");
-        tensors.tensor(&format!("{block}.modulation"), &[1, 6, DIM]);
+        tensors.tensor(&format!("{block}.modulation"), &[1, 6, dim]);
         for attention in ["self_attn", "cross_attn"] {
             for part in ["q", "k", "v", "o"] {
-                tensors.linear(&format!("{block}.{attention}.{part}"), DIM, DIM);
+                tensors.linear(&format!("{block}.{attention}.{part}"), dim, dim);
             }
-            tensors.tensor(&format!("{block}.{attention}.norm_q.weight"), &[DIM]);
-            tensors.tensor(&format!("{block}.{attention}.norm_k.weight"), &[DIM]);
+            tensors.tensor(&format!("{block}.{attention}.norm_q.weight"), &[dim]);
+            tensors.tensor(&format!("{block}.{attention}.norm_k.weight"), &[dim]);
         }
-        tensors.tensor(&format!("{block}.norm3.weight"), &[DIM]);
-        tensors.tensor(&format!("{block}.norm3.bias"), &[DIM]);
-        tensors.linear(&format!("{block}.ffn.0"), FFN, DIM);
-        tensors.linear(&format!("{block}.ffn.2"), DIM, FFN);
+        tensors.tensor(&format!("{block}.norm3.weight"), &[dim]);
+        tensors.tensor(&format!("{block}.norm3.bias"), &[dim]);
+        tensors.linear(&format!("{block}.ffn.0"), ffn, dim);
+        tensors.linear(&format!("{block}.ffn.2"), dim, ffn);
     }
     for name in extra {
         tensors.tensor(name, &[1]);
     }
-    tensors.write(name)
+    tensors
 }
 
 /// Values that differ from one element to the next in every direction.

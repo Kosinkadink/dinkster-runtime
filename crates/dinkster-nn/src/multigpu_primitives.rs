@@ -1802,6 +1802,15 @@ impl<'a> SequenceRank<'a> {
         self.tokens.saturating_sub(self.first()).min(self.local())
     }
 
+    /// Refuses a sequence so short that a rank would hold padding alone.
+    pub fn ensure_every_rank_holds_tokens(&self) -> Result<()> {
+        let ranks = self.config.world_size();
+        if self.local() * (ranks - 1) >= self.tokens {
+            bail!("{} tokens leave one of {ranks} ranks without a token", self.tokens);
+        }
+        Ok(())
+    }
+
     /// Returns once every rank has called it, or with an error as soon as one has failed.
     /// The ranks meet before any of them waits in a kernel for another.
     pub fn meet(&self) -> Result<()> {
