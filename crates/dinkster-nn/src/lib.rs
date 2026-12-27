@@ -1518,6 +1518,8 @@ pub struct MixedSiblingPart {
     pub spec: LinearSpec,
 }
 
+mod tela;
+
 #[derive(Debug, Clone)]
 pub enum LinearEncoding {
     Int8ConvRot {
@@ -1560,6 +1562,13 @@ pub enum LinearEncoding {
         bias_out_off: Option<usize>,
         full_precision_mm: bool,
         svd: Option<SvdResidualSpec>,
+    },
+    TelaW4A8 {
+        group_size: usize,
+        w_q4_off: usize,
+        scales_off: usize,
+        bias_off: Option<usize>,
+        svd: SvdResidualSpec,
     },
     W4A8ConvRot {
         group_size: usize,
@@ -1637,7 +1646,8 @@ impl LinearSpec {
             | LinearEncoding::Fp8E4M3 { w_off, .. } => Some(*w_off),
             LinearEncoding::MxFp8 { w_e4m3_off, .. } => Some(*w_e4m3_off),
             LinearEncoding::NvFp4 { w_fp4_off, .. } => Some(*w_fp4_off),
-            LinearEncoding::W4A8ConvRot { w_q4_off, .. } => Some(*w_q4_off),
+            LinearEncoding::TelaW4A8 { w_q4_off, .. }
+            | LinearEncoding::W4A8ConvRot { w_q4_off, .. } => Some(*w_q4_off),
             LinearEncoding::Gguf { w_blocks_off, .. } => Some(*w_blocks_off),
             LinearEncoding::MixedSiblings { .. } => None,
         }
@@ -1739,6 +1749,14 @@ impl LinearSpec {
                 if let Some(sv) = svd {
                     sv.relocate(delta);
                 }
+            }
+            LinearEncoding::TelaW4A8 { w_q4_off, scales_off, bias_off, svd, .. } => {
+                *w_q4_off += delta;
+                *scales_off += delta;
+                if let Some(b) = bias_off {
+                    *b += delta;
+                }
+                svd.relocate(delta);
             }
             LinearEncoding::W4A8ConvRot {
                 w_q4_off,
@@ -1842,6 +1860,7 @@ pub fn estimate_packed_linear_bytes(
                 align(n * k * compute_dtype.byte_size())
             }
         }
+        QuantSpec::TelaW4A8 { group_size, .. } => align(n * (k / 2)) + align(n * (k / group_size) * 2),
         QuantSpec::AsymW4A8Int8 { group_size, .. } => {
             align(n * (k / 2)) + align(n * (k / group_size.max(1))) + align(n * 4) + 256
         }
@@ -2977,6 +2996,10 @@ fn pack_linear_pieces(
     };
 
     match st.module_quant_spec(prefix)? {
+        QuantSpec::TelaW4A8 { .. } => tela::pack(
+            st, prefix, 0..out_features, 0..in_features,
+            lora_pair.as_ref().zip(lora.map(|(archive, _)| archive.strength())), builder,
+        ),
         QuantSpec::Int8Tensorwise { convrot_groupsize } => {
             let raw_q = st.bytes(&format!("{prefix}.weight"))?;
             let raw_sc = read_fp8_weight_scale_vec(st, prefix)?;
@@ -4203,6 +4226,26 @@ fn pack_combined_linears_col_sharded_pieces(
                 encoding: LinearEncoding::MixedSiblings { parts },
             })
         }
+        QuantSpec::TelaW4A8 { .. } => {
+            let mut parts = Vec::new();
+            let mut col_offset = 0;
+            for &p in prefixes {
+                let (n, k) = st.linear_logical_shape(p)?;
+                if k != in_features || n % world_size != 0 {
+                    bail!("Incompatible Tela column shard at {p}");
+                }
+                let width = n / world_size;
+                let start = builder.next_offset();
+                let spec = tela::pack(st, p, rank * width..(rank + 1) * width, 0..k, None, builder)?;
+                if prefixes.len() == 1 {
+                    return Ok(spec);
+                }
+                note_linear_op(builder, start, &spec);
+                parts.push(MixedSiblingPart { col_offset, spec });
+                col_offset += width;
+            }
+            Ok(LinearSpec { in_features, out_features: col_offset, encoding: LinearEncoding::MixedSiblings { parts } })
+        }
         QuantSpec::NvFp4 { full_precision_mm }
             if same_pqs
                 && prefixes
@@ -4555,6 +4598,9 @@ fn pack_linear_row_sharded_pieces(
         QuantSpec::NvFp4 { .. } if tela_nvfp4::matches(st) => {
             tela_nvfp4::pack(st, prefix, 0..out_features, k_start..k_start + local_k, compute_dtype, builder)
         }
+        QuantSpec::TelaW4A8 { .. } => tela::pack(
+            st, prefix, 0..out_features, k_start..k_start + local_k, None, builder,
+        ),
         QuantSpec::NvFp4 { full_precision_mm } => {
             if local_k % 64 != 0 {
                 bail!("TP row shard: `{prefix}` NVFP4 local_k={local_k} must be divisible by 64");

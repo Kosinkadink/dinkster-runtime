@@ -11,6 +11,29 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 #[repr(C)]
+pub struct TelaW4A8 {
+    pub x: *const c_void,
+    pub smooth: *const c_void,
+    pub weights: *const u8,
+    pub scales: *const c_void,
+    pub mid: *const c_void,
+    pub up: *const c_void,
+    pub bias: *const f32,
+    pub residual: *const c_void,
+    pub gate: *const f32,
+    pub segments: *const i32,
+    pub out: *mut c_void,
+    pub codes: *mut i8,
+    pub act_scales: *mut c_void,
+    pub m: i32,
+    pub n: i32,
+    pub k: i32,
+    pub rank: i32,
+    pub group: i32,
+    pub epilogue: i32,
+}
+
+#[repr(C)]
 pub struct TokenSampling {
     pub logits: *const c_void,
     pub scratch: *mut c_void,
@@ -35,6 +58,7 @@ pub struct TokenSampling {
 #[allow(clippy::type_complexity)]
 pub struct KernelVtable {
     pub kind: BackendKind,
+    pub tela_w4a8: Option<unsafe extern "C" fn(&TelaW4A8, *mut c_void) -> i32>,
     pub sample_sorted: Option<unsafe extern "C" fn(&TokenSampling, *mut c_void) -> i32>,
     pub supports_ck_int8_sdpa: bool,
     pub supports_sol_spark_sparse: bool,
@@ -1719,6 +1743,7 @@ pub(crate) mod cpu_stubs {
 
 pub static CPU_STUB_KERNEL_VTABLE: KernelVtable = KernelVtable {
     kind: BackendKind::Cpu,
+    tela_w4a8: None,
     sample_sorted: None,
     supports_ck_int8_sdpa: false,
     supports_sol_spark_sparse: false,
@@ -1954,6 +1979,7 @@ mod cuda_ffi {
     use super::*;
     #[allow(improper_ctypes)]
     extern "C" {
+        fn dk_tela_w4a8(params: &TelaW4A8, stream: *mut c_void) -> i32;
         fn dk_cuda_sample_sorted(params: &TokenSampling, stream: *mut c_void) -> i32;
         fn dk_cutlass_fallback_workspace_bytes() -> u64;
         fn dk_cutlass_workspace_probe_begin();
@@ -3113,6 +3139,7 @@ mod cuda_ffi {
 
     pub static VTABLE: KernelVtable = KernelVtable {
         kind: BackendKind::Cuda,
+        tela_w4a8: Some(dk_tela_w4a8),
         sample_sorted: Some(dk_cuda_sample_sorted),
         supports_ck_int8_sdpa: true,
         supports_sol_spark_sparse: true,

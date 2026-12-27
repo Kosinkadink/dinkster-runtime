@@ -20,6 +20,20 @@ pub mod trace;
 pub mod vtable;
 pub use vtable::{active_kernel_vtable, kernel_vtable_for, KernelVtable};
 
+/// Execute a packed Tela projection. All buffers must remain valid through stream completion.
+pub unsafe fn dk_tela_w4a8(params: &vtable::TelaW4A8, stream: *mut c_void) -> Result<()> {
+    let table = active_kernel_vtable();
+    let Some(run) = table.tela_w4a8 else {
+        bail!("Tela W4A8 unavailable on {:?}", table.kind);
+    };
+    trace::note("dk_tela_w4a8");
+    let rc = run(params, stream);
+    if rc != 0 {
+        bail!("Tela W4A8 failed on {:?} with code {rc}", table.kind);
+    }
+    Ok(())
+}
+
 /// Draw from the full vocabulary using the current generation's token history.
 /// All pointers must belong to the active backend and remain valid through stream completion.
 pub unsafe fn dk_llm_sample_sorted(params: &vtable::TokenSampling, stream: *mut c_void) -> Result<()> {

@@ -89,6 +89,10 @@ pub enum QuantSpec {
     NvFp4 {
         full_precision_mm: bool,
     },
+    TelaW4A8 {
+        group_size: usize,
+        rank: usize,
+    },
     AsymW4A8Int8 {
         group_size: usize,
         convrot_groupsize: usize,
@@ -100,6 +104,33 @@ pub enum QuantSpec {
 }
 
 pub type WeightArchive = SafetensorsFile;
+
+// Tela exports both mixed prefixes and self-contained, fully prefixed NVFP4 files.
+// Normalize after reading either header representation, leaving the sidecar in file order.
+fn normalize_tela_names(
+    metadata: &HashMap<String, String>,
+    tensors: &mut HashMap<String, TensorMeta>,
+) -> Result<()> {
+    let format = metadata.get("format").map(String::as_str);
+    if !matches!(format, Some("tela_w4a4_v1" | "nvfp4")) {
+        return Ok(());
+    }
+    let self_contained = format == Some("nvfp4")
+        && metadata.get("self_contained").is_some_and(|v| v == "true")
+        && metadata.get("cache_tag").is_some_and(|tag| tag.contains("nvfp4_hsvd"));
+    if !self_contained && !tensors.keys().any(|k| k.starts_with("blocks.")) {
+        return Ok(());
+    }
+    for (key, mut meta) in std::mem::take(tensors) {
+        if let Some(bare) = key.strip_prefix("model.diffusion_model.").or_else(|| key.strip_prefix("diffusion_model.")) {
+            meta.name = bare.to_owned();
+        }
+        if tensors.insert(meta.name.clone(), meta).is_some() {
+            bail!("Conflicting Tela diffusion tensor names at {key}");
+        }
+    }
+    Ok(())
+}
 
 pub struct SafetensorsFile {
     path: PathBuf,
@@ -299,9 +330,10 @@ impl SafetensorsFile {
         let dkst_fp = if let Some(cdir) = dkst_cache_dir {
             if let Ok((canon, sz, mt, ph)) = dkst::source_fingerprint(&path, &mmap) {
                 let sc_path = dkst::sidecar_path_for(cdir, &canon, sz, mt);
-                if let Some(hit) =
+                if let Some(mut hit) =
                     dkst::try_read_dkst_sidecar(&sc_path, &canon, sz, mt, ph, mmap.len())
                 {
+                    normalize_tela_names(&hit.metadata, &mut hit.tensors)?;
                     let mut layer_quant_map = HashMap::new();
                     if let Some(qm_str) = hit.metadata.get("_quantization_metadata") {
                         if let Ok(parsed) = serde_json::from_str::<QuantizationMetadataRoot>(qm_str)
@@ -462,6 +494,7 @@ impl SafetensorsFile {
             );
         }
 
+        normalize_tela_names(&metadata, &mut tensors)?;
         let empty_gt = HashMap::new();
         let has_non_f32_weights = detect_has_non_f32_weights(&layer_quant_map, &tensors, &empty_gt);
 
@@ -934,6 +967,32 @@ impl SafetensorsFile {
 
     pub fn module_quant_spec(&self, prefix: &str) -> Result<QuantSpec> {
         let w_key = format!("{prefix}.weight");
+        if let Some(q) = self.tensors.get(&format!("{prefix}.q_weight")) {
+            let [n, packed] = q.shape[..] else { bail!("Invalid Tela weight at {prefix}") };
+            let k = packed.checked_mul(2).context("Tela width overflow")?;
+            let groups = self.meta(&format!("{prefix}.w_scale"))?.shape.get(1).copied().unwrap_or(0);
+            let rank = self.meta(&format!("{prefix}.lora_up"))?.shape.get(1).copied().unwrap_or(0);
+            if n == 0 || self.contains(&w_key) || groups == 0 || k % groups != 0
+                || !matches!(k / groups, 64 | 128 | 256) || !(8..=64).contains(&rank) || rank % 8 != 0
+                || self.metadata_str("hadamard").is_some_and(|h| h != "walsh")
+            {
+                bail!("Invalid Tela W4A8 layout at {prefix}");
+            }
+            for (suffix, dtype, shape) in [
+                ("q_weight", DType::U8, &[n, packed][..]),
+                ("w_scale", DType::F16, &[n, groups][..]),
+                ("smooth_scale", DType::BF16, &[k][..]),
+                ("lora_down", DType::BF16, &[rank, k][..]),
+                ("lora_up", DType::BF16, &[n, rank][..]),
+            ] {
+                let t = self.meta(&format!("{prefix}.{suffix}"))?;
+                let len = shape.iter().try_fold(dtype.byte_size(), |v, &d| v.checked_mul(d));
+                if t.dtype != dtype || t.shape != shape || len != Some(t.byte_len()) {
+                    bail!("Invalid Tela tensor {prefix}.{suffix}: expected {dtype:?} {shape:?}");
+                }
+            }
+            return Ok(QuantSpec::TelaW4A8 { group_size: k / groups, rank });
+        }
         if let Some(&gt) = self.ggml_types.get(&w_key) {
             return Ok(QuantSpec::Gguf { ggml_type: gt });
         }
@@ -1050,9 +1109,14 @@ impl SafetensorsFile {
     /// Returns the logical `(out_features, in_features)` of a linear module at `prefix`,
     /// automatically expanding packed sub-byte formats (`NVFP4`, `AsymW4A8Int8`) or cropped `MXFP8`.
     pub fn linear_logical_shape(&self, prefix: &str) -> Result<(usize, usize)> {
+        let spec = self.module_quant_spec(prefix)?;
+        if let QuantSpec::TelaW4A8 { .. } = spec {
+            let w = self.meta(&format!("{prefix}.q_weight"))?;
+            return Ok((w.shape[0], w.shape[1] * 2));
+        }
         let w_meta = self.meta(&format!("{prefix}.weight"))?;
         let mut out_features = w_meta.shape[0];
-        let in_features = match self.module_quant_spec(prefix)? {
+        let in_features = match spec {
             QuantSpec::MxFp8 {
                 orig_shape: Some([orig_out, orig_in]),
                 ..
@@ -1805,6 +1869,69 @@ pub fn deterministic_layer_seed(key: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tela_nvfp4_prefixed_blocks_keep_their_metadata() {
+        let dir = std::env::temp_dir().join(format!("dk_tela_nvfp4_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("prefixed.safetensors");
+        let metadata = [
+            ("format", "nvfp4"),
+            ("self_contained", "true"),
+            ("cache_tag", "h3_nvfp4_hsvd_r32_v3|fixture"),
+            ("hadamard", "none"),
+        ];
+        let mut entries = [
+            RawSafetensorEntry { name: "model.diffusion_model.blocks.0.norm1.weight", dtype: "F32", shape: &[1], data: &3_f32.to_le_bytes() },
+            RawSafetensorEntry { name: "model.diffusion_model.final_layer.bias", dtype: "F32", shape: &[1], data: &7_f32.to_le_bytes() },
+        ];
+        write_raw_safetensors(&path, &metadata, &entries).unwrap();
+        for cached in [false, true] {
+            let (st, hit) = SafetensorsFile::open_with_dkst_cache(&path, &dir).unwrap();
+            assert_eq!(hit, cached);
+            assert_eq!(st.read_f32_vec("blocks.0.norm1.weight").unwrap(), [3.0]);
+            assert_eq!(st.read_f32_vec("final_layer.bias").unwrap(), [7.0]);
+            for (key, value) in metadata {
+                assert_eq!(st.metadata_str(key), Some(value));
+            }
+        }
+        write_raw_safetensors(&path, &metadata[..1], &entries).unwrap();
+        assert!(SafetensorsFile::open(&path).unwrap().contains(entries[0].name));
+        entries[1].name = "diffusion_model.blocks.0.norm1.weight";
+        write_raw_safetensors(&path, &metadata, &entries).unwrap();
+        assert!(SafetensorsFile::open(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tela_mixed_keys_resolve_without_shadowing_dense_weights() {
+        let dir = std::env::temp_dir().join(format!("dk_tela_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("mixed.safetensors");
+        let mut entries = [
+            RawSafetensorEntry { name: "model.diffusion_model.norm.weight", dtype: "F32", shape: &[1], data: &3_f32.to_le_bytes() },
+            RawSafetensorEntry { name: "blocks.0.q_weight", dtype: "U8", shape: &[2, 64], data: &[0; 128] },
+            RawSafetensorEntry { name: "blocks.0.w_scale", dtype: "F16", shape: &[2, 2], data: &[0; 8] },
+            RawSafetensorEntry { name: "blocks.0.lora_up", dtype: "BF16", shape: &[2, 8], data: &[0; 32] },
+            RawSafetensorEntry { name: "blocks.0.lora_down", dtype: "BF16", shape: &[8, 128], data: &[0; 2048] },
+            RawSafetensorEntry { name: "blocks.0.smooth_scale", dtype: "BF16", shape: &[128], data: &[0; 256] },
+        ];
+        let metadata = [("format", "tela_w4a4_v1")];
+        write_raw_safetensors(&path, &metadata, &entries).unwrap();
+        for cached in [false, true] {
+            let (st, hit) = SafetensorsFile::open_with_dkst_cache(&path, &dir).unwrap();
+            assert_eq!(hit, cached);
+            assert_eq!(st.read_f32_vec("norm.weight").unwrap(), [3.0]);
+            assert_eq!(st.linear_logical_shape("blocks.0").unwrap(), (2, 128));
+        }
+        entries[4].shape = &[128, 8];
+        write_raw_safetensors(&path, &metadata, &entries).unwrap();
+        assert!(SafetensorsFile::open(&path).unwrap().linear_logical_shape("blocks.0").is_err());
+        entries[0].name = "model.diffusion_model.blocks.0.q_weight";
+        write_raw_safetensors(&path, &metadata, &entries).unwrap();
+        assert!(SafetensorsFile::open(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn adapter_rounding_uses_the_same_module_seed_for_all_checkpoint_prefixes() {
