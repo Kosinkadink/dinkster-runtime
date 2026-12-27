@@ -56,9 +56,10 @@
 // and the meeting kernel after it behind another. Ranks that share a device and queue
 // their pass ahead can therefore stop each other: a later step's transfer, which waits
 // for a meeting, holds back a peer's transfer for the current step, which that meeting
-// waits for. Ranks that share a device, and ranks that pass keys and values through
-// host memory, wait on the host for each meeting before they queue what follows it
-// (`Usp2dAttentionContext::met`).
+// waits for. That stops ranks that share a device and ranks that pass keys and values
+// through host memory. Every rank of a Ring waits on the host for each meeting before
+// it queues what follows it (`Usp2dAttentionContext::met`); ranks on devices of their
+// own need that for the calls `plan_query_during_spin.cu` measures.
 #include <cuda_runtime.h>
 #include <chrono>
 #include <cstdio>

@@ -1366,8 +1366,6 @@ pub struct Usp2dAttentionContext<'a> {
     pub u_attn_bf16: *mut c_void,
     /// The first of the four slots of `Usp2dScratchLayout::off_kv_local`.
     kv_local: Option<(*mut u8, usize)>,
-    /// Whether the rank waits on the host for each meeting. See `met`.
-    waits_for_meetings: bool,
     ring_events: Option<(GpuEvent, GpuEvent)>,
     /// The tokens at the start of each rank's share that are of the first of two
     /// streams, when keys are handed over in the order of the streams.
@@ -1396,11 +1394,6 @@ impl<'a> Usp2dAttentionContext<'a> {
         if cfg.through_host && layout.kv_slot_bytes == 0 {
             bail!("Ring through host memory was given scratch planned without its key and value slots");
         }
-        // Ring queues work behind events, and ranks whose work the driver runs through
-        // the same queues must not queue past a meeting. See `met`.
-        let devices: Vec<usize> = clique.backends().iter().map(|backend| backend.device_ordinal()).collect();
-        let share_a_device = (1..devices.len()).any(|rank| devices[..rank].contains(&devices[rank]));
-        let waits_for_meetings = cfg.ring_degree > 1 && (cfg.through_host || share_a_device);
         let ring_events = if cfg.ring_degree > 1 {
             Some((
                 GpuEvent::new_on(lane_backend)?,
@@ -1425,7 +1418,6 @@ impl<'a> Usp2dAttentionContext<'a> {
                 kv_local: cfg
                     .through_host
                     .then(|| (ws_base.add(layout.off_kv_local), layout.kv_slot_bytes)),
-                waits_for_meetings,
                 ring_events,
                 prefixes: None,
             })
@@ -1483,25 +1475,32 @@ impl<'a> Usp2dAttentionContext<'a> {
         }
     }
 
-    /// Called once this rank has queued a meeting. A rank of a Ring that passes keys and
-    /// values through host memory, or that shares its device with another rank, waits
-    /// here, on the host, until the meeting has happened, so that nothing it queues
-    /// afterwards waits for a peer.
+    /// Called once this rank has queued a meeting. A rank of a Ring waits here, on the
+    /// host, until the meeting has happened, so that it queues nothing and calls nothing in
+    /// the driver while a kernel of its own waits for a peer. A rank of a Ring that queued
+    /// its pass ahead could stop the group in two ways.
     ///
     /// The driver runs work that waits for another stream's event through a few queues
     /// that every stream of a device shares: four for copies to host memory, four for
     /// copies from it, eight for kernels and copies within the device. Work that waits
     /// in a queue holds back all work behind it, whichever stream that is from
     /// (`benches/streams_behind_event.cu`). Each step of a Ring queues its transfer of
-    /// keys and values behind an event. A rank that queued its whole pass ahead would
-    /// leave a later step's transfer waiting for a meeting. A peer whose transfer for
-    /// the current step came behind that one could not finish the step, the meeting
-    /// would never happen, and no rank would move.
+    /// keys and values behind an event. A later step's transfer, queued ahead, would
+    /// wait for a meeting, and a peer on the same device or with buffers in host memory
+    /// whose transfer for the current step came behind that one could not finish the
+    /// step the meeting waits for.
     ///
-    /// Ranks on devices of their own that exchange over direct links queue ahead.
-    /// Whether devices share these queues is not measured.
+    /// The first cuBLASLt product on a device, and the plan query of some products,
+    /// do not return while a kernel on that device waits for a peer, and until they
+    /// return no thread can queue a copy between the two devices
+    /// (`benches/plan_query_during_spin.cu`). A rank that had queued its pass ahead and
+    /// went on to such a call, as a model's first pass does, would be in the driver
+    /// until a meeting whose transfer the peer could no longer queue.
+    ///
+    /// The ranks of a head split queue ahead: their meetings wait for a peer's kernels
+    /// and for no copy between the devices, which is what a waiting driver call keeps out.
     fn met(&self) -> Result<()> {
-        if self.waits_for_meetings {
+        if self.cfg.ring_degree > 1 {
             self.lane_backend.sync_compute()?;
         }
         Ok(())
