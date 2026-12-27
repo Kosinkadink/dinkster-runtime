@@ -271,6 +271,12 @@ fn tile_batch(image: bool, quantized: bool, tiles: usize) -> usize {
     tiles.min(if image { 16 } else if quantized { 2 } else { 7 })
 }
 
+fn temporal_overlap() -> usize {
+    let chunk = CLIP_LENGTH.div_ceil(VIDEO_VAE_RATIO_T);
+    let overlap = clip_tokens(false, 2) - chunk;
+    (overlap * VIDEO_VAE_RATIO_T).saturating_sub(chunk * VIDEO_VAE_RATIO_T - CLIP_LENGTH)
+}
+
 fn task_capacity(clip: usize, ratio: usize) -> usize {
     (clip * ratio * std::mem::size_of::<VitVaeFrameTask>()).next_multiple_of(256)
 }
@@ -567,7 +573,7 @@ impl MiniMaxVideoVaeDecoder {
         Ok(caps)
     }
 
-    pub fn host_weight_capacity(path: &Path, t: usize, h: usize, w: usize) -> Result<(usize, usize, usize, usize)> {
+    pub fn host_weight_capacity(path: &Path, t: usize, h: usize, w: usize, ranks: usize) -> Result<(usize, usize, usize, usize)> {
         let st = SafetensorsFile::open(path)?;
         let arch = VitVaeArch::detect(&st)?;
         anyhow::ensure!(t > 0 && h > 0 && w > 0 && (arch.patch_size_t != 1 || t == 1), "Invalid VAE dimensions");
@@ -590,12 +596,23 @@ impl MiniMaxVideoVaeDecoder {
             .into_iter().map(|n| n.next_multiple_of(256)).sum::<usize>();
         // The caller owns a contiguous input copy and the destination. The pinned
         // upload and download coexist with the host tile and frame plans.
-        let plans = tiles * std::mem::size_of::<TileDecodeMeta>() + coords
-            + 3 * (x + y) * std::mem::size_of::<usize>()
-            + chunks * std::mem::size_of::<ChunkDecodePlan>() + tasks + rope + params;
-        let staging = latent + output + plans
-            + PinnedHostBuffer::allocation_bytes(output.max(4096))
+        let lane = tiles * std::mem::size_of::<TileDecodeMeta>() + coords
+            + 3 * (x + y) * std::mem::size_of::<usize>() + rope + params;
+        let shared = latent + output + chunks * std::mem::size_of::<ChunkDecodePlan>() + tasks;
+        let single = lane + PinnedHostBuffer::allocation_bytes(output.max(4096))
             + PinnedHostBuffer::allocation_bytes(upload.max(4096));
+        let staging = shared + if ranks > 1 && chunks > 1 {
+            // Each lane downloads one clip at a time. The assembler keeps both
+            // sides of each seam, but the input and final destination are shared.
+            let frame = h * w * VAE_RATIO * VAE_RATIO * OUT_CHANNELS * 4;
+            let overlap = temporal_overlap();
+            let download = PinnedHostBuffer::allocation_bytes(((CLIP_LENGTH + overlap) * frame).max(4096));
+            let parallel = 2 * (chunks - 1) * overlap * frame
+                + ranks.min(chunks) * (lane + rope / batch + download);
+            single.max(parallel)
+        } else {
+            single
+        };
         Ok((total, blocks, scratch, staging))
     }
 
@@ -2459,10 +2476,12 @@ impl MiniMaxVideoVaeDecoder {
         Ok(num_resident_blocks)
     }
 
-    /// Evaluates temporal Video VAE chunks in parallel across `workers` (`2..8` GPUs sharing
-    /// `1x` `Arc<SharedHostWeights>`) via universal `dinkster_nn::run_parallel_work_items`,
-    /// blending the temporal overlap boundary frames deterministically to match single-GPU
-    /// output bit-for-bit (`max_abs_diff == 0.0`).
+    /// The number of independent temporal jobs, before any decoder is loaded.
+    pub fn temporal_jobs(t_lat: usize) -> usize {
+        decode_temporal_chunks(t_lat).1
+    }
+
+    /// Decode temporal chunks in parallel and blend their boundaries in frame order.
     pub fn decode_multigpu(
         workers: &mut [(&MiniMaxVideoVaeDecoder, &mut ExecutionContext)],
         latent: &[f32],
@@ -2470,10 +2489,29 @@ impl MiniMaxVideoVaeDecoder {
         h_lat: usize,
         w_lat: usize,
     ) -> Result<VideoVaeDecodeResult> {
-        if workers.is_empty() {
-            bail!("MiniMaxVideoVaeDecoder::decode_multigpu requires at least 1 GPU worker");
+        let first_dec = workers.first().context("No video decoder workers")?.0;
+        let shape = first_dec.output_shape(t_lat, h_lat, w_lat);
+        let mut frames = vec![0.0; shape.iter().product()];
+        let num_resident_blocks = Self::decode_multigpu_into(
+            workers, latent, t_lat, h_lat, w_lat, &mut frames,
+        )?;
+        Ok(VideoVaeDecodeResult { frames, shape, num_resident_blocks })
+    }
+
+    pub fn decode_multigpu_into(
+        workers: &mut [(&MiniMaxVideoVaeDecoder, &mut ExecutionContext)],
+        latent: &[f32],
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        final_video: &mut [f32],
+    ) -> Result<usize> {
+        let first_dec = workers.first().context("No video decoder workers")?.0;
+        if t_lat == 0 || h_lat == 0 || w_lat == 0 ||
+            final_video.len() != first_dec.output_shape(t_lat, h_lat, w_lat).iter().product::<usize>()
+        {
+            bail!("Invalid video dimensions or destination length");
         }
-        let first_dec = workers[0].0;
         let is_image_vae = first_dec.arch.patch_size_t == 1;
         let (z_t_padded, num_chunks) = if is_image_vae || t_lat <= 1 {
             (1usize, 1usize)
@@ -2483,7 +2521,7 @@ impl MiniMaxVideoVaeDecoder {
         };
         if workers.len() == 1 || num_chunks <= 1 {
             let (dec0, ctx0) = &mut workers[0];
-            return dec0.decode_with_context(ctx0, latent, t_lat, h_lat, w_lat);
+            return dec0.decode_into_with_context(ctx0, latent, t_lat, h_lat, w_lat, final_video);
         }
 
         #[derive(Clone)]
@@ -2499,7 +2537,6 @@ impl MiniMaxVideoVaeDecoder {
         }
 
         struct StandaloneChunkOut {
-            body_final_f32: Vec<f32>,
             head_ov_f32: Vec<f32>,
             tail_ov_f32: Vec<f32>,
             num_resident: usize,
@@ -2511,8 +2548,7 @@ impl MiniMaxVideoVaeDecoder {
             (tokens_chunk_size - (TOKEN_DROP % tokens_chunk_size)) % tokens_chunk_size;
         let frame_pre_padding =
             (VIDEO_VAE_RATIO_T - (CLIP_LENGTH % VIDEO_VAE_RATIO_T)) % VIDEO_VAE_RATIO_T;
-        let frame_overlap =
-            (token_overlap * VIDEO_VAE_RATIO_T).saturating_sub(frame_pre_padding);
+        let frame_overlap = temporal_overlap();
         let chunk_dec = tokens_chunk_size * VIDEO_VAE_RATIO_T;
         let split_count = usize::from(TOKEN_DROP > 0) + 1;
         let out_h = h_lat * VAE_RATIO;
@@ -2631,6 +2667,17 @@ impl MiniMaxVideoVaeDecoder {
             });
         }
 
+        // Give each job a disjoint destination. Only overlap pixels need to survive
+        // until the adjacent job finishes, not a second copy of the entire video.
+        let mut remaining = &mut final_video[..];
+        let mut destinations = Vec::with_capacity(num_chunks);
+        anyhow::ensure!(write_pos == out_frames, "Incomplete video chunk plan");
+        for spec in &specs_per_chunk {
+            anyhow::ensure!(spec.head_ov_ext <= spec.final_count, "Invalid video seam length");
+            let (frames, rest) = remaining.split_at_mut(spec.final_count * frame_stride);
+            remaining = rest;
+            destinations.push(std::sync::Mutex::new(&mut frames[spec.head_ov_ext * frame_stride..]));
+        }
         let chunk_outs = dinkster_nn::run_parallel_work_items(
             workers,
             num_chunks,
@@ -3159,12 +3206,12 @@ impl MiniMaxVideoVaeDecoder {
                     }
                 }
                 be_lane.sync_compute()?;
-                let (body_final_f32, head_ov_f32, tail_ov_f32) = {
+                let (head_ov_f32, tail_ov_f32) = {
                     let pout = ctx.ensure_pinned_out(need_pin_out)?;
                     let raw = pout.as_slice();
-                    let mut body_v = vec![0.0f32; body_frames * frame_stride];
                     if body_bytes > 0 {
-                        par_copy_bytes(bytemuck::cast_slice_mut(&mut body_v), &raw[..body_bytes]);
+                        let mut dst = destinations[chunk_i].lock().unwrap();
+                        par_copy_bytes(bytemuck::cast_slice_mut(*dst), &raw[..body_bytes]);
                     }
                     let head_elems = cspec.head_ov_ext * frame_stride;
                     let tail_elems = cspec.tail_ov_count * frame_stride;
@@ -3183,14 +3230,13 @@ impl MiniMaxVideoVaeDecoder {
                                 ..body_bytes + (head_elems + tail_elems) * 4],
                         );
                     }
-                    (body_v, head_v, tail_v)
+                    (head_v, tail_v)
                 };
                 let num_resident = dec.streamer.num_resident();
                 guard.finish_pass(ctx)?;
                 ctx.leave_workspace_idle();
 
                 Ok(StandaloneChunkOut {
-                    body_final_f32,
                     head_ov_f32,
                     tail_ov_f32,
                     num_resident,
@@ -3198,8 +3244,7 @@ impl MiniMaxVideoVaeDecoder {
             },
         )?;
 
-        let shape = first_dec.output_shape(t_lat, h_lat, w_lat);
-        let mut final_video = vec![0.0f32; out_frames * frame_stride];
+        drop(destinations);
         let mut prev_tail: Vec<f32> = Vec::new();
         let mut min_resident = usize::MAX;
         for (chunk_i, cout) in chunk_outs.into_iter().enumerate() {
@@ -3225,26 +3270,12 @@ impl MiniMaxVideoVaeDecoder {
                     dst_slice[px + 2] = (fb * 0.225 + 0.406).clamp(0.0, 1.0);
                 }
             }
-            let body_frames = cspec.final_count.saturating_sub(ext);
-            if body_frames > 0 {
-                let dst_start = (cspec.out_frame_start + ext) * frame_stride;
-                final_video[dst_start..dst_start + body_frames * frame_stride]
-                    .copy_from_slice(&cout.body_final_f32);
-            }
             if cspec.tail_ov_count > 0 {
                 prev_tail = cout.tail_ov_f32;
             }
         }
 
-        Ok(VideoVaeDecodeResult {
-            frames: final_video,
-            shape,
-            num_resident_blocks: if min_resident == usize::MAX {
-                0
-            } else {
-                min_resident
-            },
-        })
+        Ok(min_resident)
     }
 }
 

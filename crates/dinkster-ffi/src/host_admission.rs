@@ -490,7 +490,7 @@ fn demand_of(spec: &AdmissionSpec) -> Result<HostDemand> {
     let schedule = schedule.map(|named| SampleSchedule { steps: named.steps, sampler: &named.sampler });
     let mut demand = HostDemand::default();
     for weights in &spec.weights {
-        demand = demand.beside(weights.demand(schedule)?)?;
+        demand = demand.beside(weights.demand_on(schedule, spec.ranks)?)?;
     }
     Ok(demand)
 }

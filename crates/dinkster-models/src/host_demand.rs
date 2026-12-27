@@ -185,6 +185,10 @@ impl WeightSpec {
     /// The host layout of the weights, and the rows they compute for a call that samples
     /// `schedule`.
     pub fn demand(&self, schedule: Option<SampleSchedule>) -> Result<HostDemand> {
+        self.demand_on(schedule, 1)
+    }
+
+    pub fn demand_on(&self, schedule: Option<SampleSchedule>, ranks: usize) -> Result<HostDemand> {
         Ok(match self {
             Self::H3Diffusion { path, adapters, controls, windowed } => {
                 let mut demand = MiniMaxH3Model::host_demand(path, adapters, schedule)?;
@@ -212,7 +216,7 @@ impl WeightSpec {
             }
             Self::H3VideoDecoder { path, latent: [frames, height, width] } => {
                 let (total, streamed, largest, transient) =
-                    MiniMaxVideoVaeDecoder::host_weight_capacity(path, *frames, *height, *width)?;
+                    MiniMaxVideoVaeDecoder::host_weight_capacity(path, *frames, *height, *width, ranks)?;
                 HostDemand { total, streamed, largest, transient, ..Default::default() }
             }
             Self::H3AudioDecoder { path, steps } => MiniMaxAudioVaeDecoder::host_demand(path, *steps)?,

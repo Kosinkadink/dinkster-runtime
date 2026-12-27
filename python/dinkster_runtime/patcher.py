@@ -992,6 +992,13 @@ def _get_ffi() -> ctypes.CDLL:
             ctypes.c_size_t,
         ]
         lib.dk_minimax_video_vae_decode_f32.restype = ctypes.c_int32
+        lib.dk_minimax_video_vae_temporal_jobs.argtypes = [ctypes.c_size_t]
+        lib.dk_minimax_video_vae_temporal_jobs.restype = ctypes.c_size_t
+        lib.dk_minimax_video_vae_decode_parallel_f32.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t,
+            *lib.dk_minimax_video_vae_decode_f32.argtypes[1:],
+        ]
+        lib.dk_minimax_video_vae_decode_parallel_f32.restype = ctypes.c_int32
         lib.dk_minimax_video_vae_encode_frame_f32.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_float),
@@ -6346,19 +6353,35 @@ class DinksterMiniMaxVideoVaeDecoder:
         out = self.decode_buffer(memoryview(lat.numpy()), grant=grant)
         return torch.frombuffer(out, dtype=torch.float32).reshape(out.shape)
 
-    def decode_buffer(self, lat: memoryview, *, grant: ManagedGrant | None = None) -> memoryview:
-        """`decode` for a buffer. In a worker that manages memory the call passes its
-        `grant`, which the first decode also loads under."""
+    @staticmethod
+    def temporal_jobs(frames: int) -> int:
+        return int(_get_ffi().dk_minimax_video_vae_temporal_jobs(frames))
+
+    def decode_buffer(
+        self, lat: memoryview, *, grant: ManagedGrant | None = None,
+        peers: Sequence[DinksterMiniMaxVideoVaeDecoder] = (),
+    ) -> memoryview:
+        """Decode into a single host buffer. Peers share the call's grant and checkpoint."""
         if lat.ndim != 5 or lat.shape[:2] != (1, 24) or not all(lat.shape[2:]):
             raise ValueError(f"MiniMax-H3 video latent has shape {lat.shape}, expected [1, 24, T, H, W]")
+        decoders = (self, *peers)
+        if peers and (grant is None or len(decoders) > self.temporal_jobs(lat.shape[2])):
+            raise ValueError("Parallel decode requires a managed grant and one chunk per GPU")
         src = _f32_input(lat)
-        self._ensure_loaded(grant)
+        for decoder in decoders:
+            decoder._ensure_loaded(grant)
         shape = (ctypes.c_size_t * 5)()
         if self._lib.dk_minimax_video_vae_output_shape(self._handle, *lat.shape[2:], shape) != 0:
             raise RuntimeError("dk_minimax_video_vae_output_shape failed")
         out = (ctypes.c_float * prod(shape))()
-        _bind(self._lib, "minimax_video_vae", grant, self._handle)
-        if self._lib.dk_minimax_video_vae_decode_f32(self._handle, src, len(src), *lat.shape[2:], out, len(out)):
+        args = (src, len(src), *lat.shape[2:], out, len(out))
+        for decoder in decoders:
+            _bind(self._lib, "minimax_video_vae", grant, decoder._handle)
+        if peers:
+            handles = (ctypes.c_void_p * len(decoders))(*(d._handle for d in decoders))
+            if self._lib.dk_minimax_video_vae_decode_parallel_f32(handles, len(handles), *args):
+                _raise_last_err(self._lib, "dk_minimax_video_vae_decode_parallel_f32")
+        elif self._lib.dk_minimax_video_vae_decode_f32(self._handle, *args):
             _raise_last_err(self._lib, "dk_minimax_video_vae_decode_f32")
         return memoryview(out).cast("B").cast("f", tuple(shape))
 

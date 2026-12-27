@@ -4380,6 +4380,63 @@ pub unsafe extern "C" fn dk_minimax_video_vae_decode_f32(
 }
 
 #[no_mangle]
+pub extern "C" fn dk_minimax_video_vae_temporal_jobs(t_lat: usize) -> usize {
+    if t_lat == 0 || t_lat > i32::MAX as usize { return 0; }
+    MiniMaxVideoVaeDecoder::temporal_jobs(t_lat)
+}
+
+/// Each decoder must be on a distinct device in the same invocation. Keep all
+/// leases until the worker threads have joined, including on a failed chunk.
+#[no_mangle]
+pub unsafe extern "C" fn dk_minimax_video_vae_decode_parallel_f32(
+    handles: *const *const DkMiniMaxVideoVaeHandle,
+    count: usize,
+    latent: *const f32,
+    latent_len: usize,
+    t: usize,
+    h: usize,
+    w: usize,
+    out: *mut f32,
+    out_len: usize,
+) -> i32 {
+    let result = (|| -> Result<()> {
+        ensure!(!handles.is_null() && !latent.is_null() && !out.is_null(), "Missing video decode buffer");
+        ensure!((2..=dinkster_hal::multigpu::MAX_WORKGROUP_RANKS).contains(&count)
+            && count <= dk_minimax_video_vae_temporal_jobs(t), "Invalid GPU count for temporal decode");
+        let handles = std::slice::from_raw_parts(handles, count);
+        let mut calls = Vec::with_capacity(count);
+        let mut contexts = Vec::with_capacity(count);
+        let mut devices = Vec::with_capacity(count);
+        for &ptr in handles {
+            let handle = ptr.as_ref().context("Missing video decoder")?;
+            let ordinal = handle.backend.device_ordinal();
+            ensure!(!devices.contains(&ordinal), "Repeated video decoder device {ordinal}");
+            devices.push(ordinal);
+            ensure!(handle.ckpt == (*handles[0]).ckpt, "Video decoders use different checkpoints");
+            let (call, model) = handle.execution.run_shared_within(|path| WeightSpec::H3VideoDecoder {
+                path, latent: [t, h, w],
+            })?;
+            let decoder = model.decoder.as_ref().context("Frame encoder cannot decode video")?;
+            let call = call.context("Parallel video decode requires a managed grant")?;
+            calls.push((call, decoder));
+            ensure!(Arc::ptr_eq(calls[0].0.grant(), calls.last().unwrap().0.grant()),
+                "Video decoders must share the same grant");
+            contexts.push(dinkster_nn::ExecutionContext::from_backend(&handle.backend));
+        }
+        let mut workers: Vec<_> = calls.iter().map(|(_, dec)| *dec).zip(&mut contexts).collect();
+        MiniMaxVideoVaeDecoder::decode_multigpu_into(
+            &mut workers, std::slice::from_raw_parts(latent, latent_len), t, h, w,
+            std::slice::from_raw_parts_mut(out, out_len),
+        )?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => 0,
+        Err(e) => { set_err(&e); -1 }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn dk_minimax_video_vae_mapped_vmm_bytes(h: *const DkMiniMaxVideoVaeHandle) -> usize {
     if h.is_null() {
         return 0;

@@ -1799,7 +1799,9 @@ where
         return Ok(out);
     }
 
-    let next_idx = AtomicUsize::new(0);
+    // Give each participating device one job before distributing the rest by
+    // readiness. Otherwise a fast first lane can consume a forced two-job split.
+    let next_idx = AtomicUsize::new(workers.len());
     let failed = AtomicBool::new(false);
     let results: Vec<std::sync::Mutex<Option<Out>>> =
         (0..num_items).map(|_| std::sync::Mutex::new(None)).collect();
@@ -1810,22 +1812,20 @@ where
         let res_ref = &results;
         let eval_ref = &eval_item;
         let mut handles = Vec::with_capacity(workers.len());
-        for (rank, (model_ref, ctx_ref)) in workers.iter_mut().enumerate() {
+        for (rank, (model_ref, ctx_ref)) in workers.iter_mut().take(num_items).enumerate() {
             let m = *model_ref;
             let c: &mut ExecutionContext = *ctx_ref;
             handles.push(s.spawn(move || -> Result<()> {
                 c.backend().bind_thread();
-                loop {
+                let mut item = rank;
+                while item < num_items {
                     if fail_ref.load(Ordering::Acquire) {
-                        return Ok(());
-                    }
-                    let item = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if item >= num_items {
                         return Ok(());
                     }
                     match eval_ref(rank, item, m, c) {
                         Ok(val) => {
                             *res_ref[item].lock().unwrap() = Some(val);
+                            item = next_ref.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(e) => {
                             fail_ref.store(true, Ordering::Release);
@@ -1833,6 +1833,7 @@ where
                         }
                     }
                 }
+                Ok(())
             }));
         }
         handles
