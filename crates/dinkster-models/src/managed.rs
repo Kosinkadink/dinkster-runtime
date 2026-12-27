@@ -103,8 +103,8 @@ pub trait ManagedResources {
     /// an admission counts and holds them through these owners.
     fn host_weights(&self) -> Declared<Vec<Arc<dyn HostWeightOwner>>>;
 
-    /// This rank's own adapter factors: their owner once adapters are loaded.
-    fn adapter_factors(&self) -> Declared<Option<Arc<dyn HostWeightOwner>>>;
+    /// This rank can own both merged and paged bypass factors.
+    fn adapter_factors(&self) -> Declared<Vec<Arc<dyn HostWeightOwner>>>;
 
     /// Returns the scratch the model keeps between calls to the device pool, once every
     /// sampling rank has joined.
@@ -1177,8 +1177,8 @@ impl<'a> Resting<'a> {
         self.0.host_weight_owners()
     }
 
-    pub fn factor_owner(&mut self, rank: usize) -> Result<Option<Arc<dyn HostWeightOwner>>> {
-        self.0.factor_owner(rank)
+    pub fn factor_owners(&mut self, rank: usize) -> Result<Vec<Arc<dyn HostWeightOwner>>> {
+        self.0.factor_owners(rank)
     }
 
     pub fn mapped_bytes_by_rank(&mut self, bytes: &mut [usize]) -> Result<()> {

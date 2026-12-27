@@ -5506,6 +5506,8 @@ def host_weight_bytes_by_model(models: Sequence[object]) -> list[int]:
             if group:
                 groups.append(group)
                 indices.append(index)
+    if not groups:
+        return [0] * len(models)
     owners = (ctypes.c_void_p * len(groups))(*groups)
     sizes = (ctypes.c_size_t * len(groups))()
     _get_ffi().dk_host_weight_bytes_by_group(owners, len(groups), sizes)

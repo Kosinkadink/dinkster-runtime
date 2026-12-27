@@ -23,9 +23,10 @@ pub const LATENT_CHANNELS: usize = 16;
 /// Values of a patch of 2 by 2 latent values.
 const PATCH: usize = 4 * LATENT_CHANNELS;
 
-/// The tensors of a checkpoint by name and shape.
+/// The tensors of a checkpoint by name and shape, and whether its matrices are stored as
+/// FP8 rather than F32.
 #[derive(Default)]
-struct Tensors(Vec<(String, Vec<usize>)>);
+struct Tensors(Vec<(String, Vec<usize>)>, bool);
 
 impl Tensors {
     fn tensor(&mut self, name: &str, shape: &[usize]) {
@@ -52,7 +53,9 @@ impl Tensors {
         for (name, shape) in &self.0 {
             let start = data_len;
             let count = shape.iter().product::<usize>();
-            data_len += count * 4;
+            let fp8 = self.1 && shape.len() == 2 && name.ends_with(".weight");
+            assert!(!(fp8 && values), "FP8 matrices are written as a hole");
+            data_len += if fp8 { count } else { count * 4 };
             let scale = name.contains("norm") && !name.ends_with(".bias") && shape.len() == 1;
             for _ in 0..if values { count } else { 0 } {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -60,10 +63,11 @@ impl Tensors {
                 let value = if scale { 1.0 + noise * 0.1 } else { noise * 0.2 };
                 data.extend_from_slice(&value.to_le_bytes());
             }
+            let dtype = if fp8 { "F8_E4M3" } else { "F32" };
             let shape = shape.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
             write!(
                 header,
-                r#""{name}":{{"dtype":"F32","shape":[{shape}],"data_offsets":[{start},{data_len}]}},"#
+                r#""{name}":{{"dtype":"{dtype}","shape":[{shape}],"data_offsets":[{start},{data_len}]}},"#
             )
             .unwrap();
         }
@@ -104,6 +108,20 @@ pub fn write_tiny_image_wan(name: &str) -> PathBuf {
 /// publish them but with one block, and a hole for its weights: 1.7 GB for the widest.
 pub fn write_wan_header(name: &str, width: usize) -> PathBuf {
     wan(width, LATENT_CHANNELS, 4 * width, 1, &[]).write(name, false)
+}
+
+/// `write_wan_header` of the tiny width with its matrices stored as FP8. Without
+/// `input_scales` each layer rounds its activations on a scale it takes from the rows of
+/// a call; with them, on the scale the checkpoint stores for the layer.
+pub fn write_fp8_wan_header(name: &str, input_scales: bool) -> PathBuf {
+    let mut tensors = wan(DIM, LATENT_CHANNELS, 512, 1, &[]);
+    tensors.1 = true;
+    let matrices: Vec<_> =
+        tensors.0.iter().filter(|(_, shape)| shape.len() == 2).map(|(name, _)| name.clone()).collect();
+    for weight in matrices.iter().filter(|_| input_scales) {
+        tensors.tensor(&weight.replace(".weight", ".input_scale"), &[1]);
+    }
+    tensors.write(name, false)
 }
 
 fn wan(dim: usize, reads: usize, ffn: usize, blocks: usize, extra: &[&str]) -> Tensors {
@@ -344,7 +362,8 @@ pub fn uneven_shares_match_one_rank(
     };
     let row = |step: usize, block: usize, requested: &str, actual: &str, reason: Option<&str>| {
         serde_json::json!({
-            "step": step, "block": block, "requested": requested, "actual": actual, "reason": reason,
+            "step": step, "block": block, "site": "self", "requested": requested, "actual": actual,
+            "reason": reason,
         })
     };
     let rows = |schedule: &AttentionSchedule| -> Result<Vec<serde_json::Value>> {

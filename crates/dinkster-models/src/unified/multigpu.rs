@@ -156,6 +156,9 @@ pub struct RankRequest<'a> {
     pub requested: SamplingStrategy,
     /// Attention heads the family's sequence split divides among ranks, if it has one.
     pub sequence_heads: Option<usize>,
+    /// The ranks of a sequence split would round by the rows each holds
+    /// (`dinkster_nn::rounds_activations_by_call`), so the checkpoint gets none.
+    pub rounds_by_share: bool,
     pub steps: usize,
     pub cfg: f32,
     pub has_negative: bool,
@@ -177,6 +180,9 @@ pub enum RankReason {
     NoWindows,
     Controls,
     NoSequenceSplit,
+    /// The checkpoint's layers round by the rows of a call, so ranks that each hold a
+    /// share of the tokens would not compute what one device computes.
+    RoundsByShare,
     PeerAccess { rank: usize },
     Heads { heads: usize, ranks: usize },
     Budget { rank: usize },
@@ -210,6 +216,11 @@ impl std::fmt::Display for RankReason {
             Self::NoWindows => write!(f, "no context windows are set"),
             Self::Controls => write!(f, "sequence splitting does not support control latents"),
             Self::NoSequenceSplit => write!(f, "this model has no sequence split"),
+            Self::RoundsByShare => write!(
+                f,
+                "this checkpoint's FP8 layers round activations by the tokens a GPU holds, \
+                 which a sequence split would change"
+            ),
             Self::PeerAccess { rank } => {
                 write!(f, "GPU {rank} has no usable direct link to the GPUs before it")
             }
@@ -386,6 +397,9 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
     ) -> std::result::Result<(Vec<usize>, Option<RankReason>), RankReason> {
         use RankReason as Reason;
         let heads = request.sequence_heads.ok_or(Reason::NoSequenceSplit)?;
+        if request.rounds_by_share {
+            return Err(Reason::RoundsByShare);
+        }
         if request.windows.is_some() {
             return Err(Reason::WindowsFirst);
         }
@@ -717,6 +731,8 @@ pub struct UniversalMultiGpuEngine {
     family_kind: DiffusionFamilyKind,
     /// Attention heads the model's sequence split divides among ranks, if it has one.
     sequence_heads: Option<usize>,
+    /// The ranks of a sequence split would round by the rows each holds.
+    rounds_by_share: bool,
     media_desc: FamilyMediaDescriptor,
     in_channels: usize,
     out_channels: usize,
@@ -808,6 +824,7 @@ impl UniversalMultiGpuEngine {
         let st_meta = SafetensorsFile::open(&path)
             .with_context(|| format!("Failed to inspect {}", path.display()))?;
         let family_kind = detect_diffusion_family(&st_meta)?;
+        let rounds_by_share = dinkster_nn::rounds_activations_by_call(&st_meta)?;
         drop(st_meta);
 
         let (meta_tx, meta_rx) = std::sync::mpsc::channel();
@@ -849,6 +866,7 @@ impl UniversalMultiGpuEngine {
             host_weights,
             family_kind,
             sequence_heads,
+            rounds_by_share,
             media_desc,
             in_channels,
             out_channels,
@@ -1017,9 +1035,9 @@ impl UniversalMultiGpuEngine {
     }
 
     /// Unlike checkpoint pages, each replica owns its own packed LoRA factors.
-    pub fn factor_owner(&mut self, rank: usize) -> Result<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+    pub fn factor_owners(&mut self, rank: usize) -> Result<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
         self.workgroup.with_ranks(|ranks| {
-            Ok(ranks.get(rank).context("Unknown diffusion rank")?.model.factor_owner())
+            Ok(ranks.get(rank).context("Unknown diffusion rank")?.model.factor_owners())
         })
     }
 
@@ -1265,6 +1283,7 @@ impl UniversalMultiGpuEngine {
         let request = RankRequest {
             requested: strategy,
             sequence_heads: self.sequence_heads,
+            rounds_by_share: self.rounds_by_share,
             steps: sigmas.len().saturating_sub(1),
             cfg: guider.cfg_scale,
             has_negative: neg_cond.is_some(),

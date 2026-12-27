@@ -34,7 +34,8 @@ use dinkster_nn::window_plan::{
     WindowPlanLayer,
 };
 use dinkster_nn::{
-    estimate_packed_linear_bytes, exec_linear, pack_combined_linears, pack_linear, BlobSink,
+    estimate_packed_linear_bytes, exec_linear_with_workspace as exec_linear, pack_combined_linears,
+    pack_linear, BlobSink, LinearWorkspace,
     BlockSpan, BlockStreamer, CarriedBuf, LinearEncoding, LinearScratch, LinearSpec, ResidentPtrs,
     SequenceRank, Usp2dAttentionContext, Usp2dScratchLayout,
 };
@@ -615,11 +616,14 @@ impl WanEngine {
     }
 
     /// What is read of the checkpoint at `path` to plan a sample before it is loaded,
-    /// from one opening of it: `host_weight_capacity` and `sequence_heads`.
-    pub fn host_plan(path: &Path) -> Result<((usize, usize, usize), Option<usize>)> {
+    /// from one opening of it: `host_weight_capacity`, `sequence_heads`, and whether the
+    /// ranks of a sequence split round by the rows each holds
+    /// (`dinkster_nn::rounds_activations_by_call`).
+    pub fn host_plan(path: &Path) -> Result<((usize, usize, usize), Option<usize>, bool)> {
         let st = SafetensorsFile::open(path)?;
         let pfx = detect_wan_prefix(&st)?;
-        Ok((Self::capacity_of(&st, pfx)?, sequence_heads_of(&st, pfx)?))
+        let by_share = dinkster_nn::rounds_activations_by_call(&st)?;
+        Ok((Self::capacity_of(&st, pfx)?, sequence_heads_of(&st, pfx)?, by_share))
     }
 
     fn capacity_of(st: &SafetensorsFile, pfx: &str) -> Result<(usize, usize, usize)> {
@@ -1473,7 +1477,7 @@ impl WanEngine {
         tmp_buf_a: *mut c_void,
         tmp_buf_b: *mut c_void,
         hook_mid_ptr: *mut c_void,
-        lscratch: &LinearScratch,
+        lscratch: &LinearWorkspace<'_>,
     ) -> Result<()> {
         // Pinned before the scratch allocation, which may ask idle weights for memory.
         let stem = self.stem_head.hold_all()?;
@@ -2319,7 +2323,7 @@ impl WanEngine {
         pv_skip_eps: Option<f32>,
         pv_skip_cnt_ptr: *mut u64,
         pv_tot_cnt_ptr: *mut u64,
-        lscratch: &LinearScratch,
+        lscratch: &LinearWorkspace<'_>,
         usp: Option<&Usp2dAttentionContext<'_>>,
     ) -> Result<()> {
         let b_stream = be.compute_stream();
@@ -2705,9 +2709,9 @@ impl WanEngine {
             (k_buf_ptr as *const c_void, v_stream_ptr as *const c_void)
         };
 
-        // A transformer self-attention schedule does not apply to the separate text/image KVs.
         let mut cross = dinkster_nn::current_attention_step_context();
-        let _cross_attention = cross.schedule.take().map(|_| cross.install());
+        cross.site = dinkster_kernels::AttentionSite::TextCross;
+        let _cross_attention = cross.install();
         let kv_b_stride = if b_ctx == 1 && b > 1 { 0 } else { s_txt * d };
         flash_attn_bf16_strided_out_checked(
             q_buf_ptr,
@@ -2821,6 +2825,9 @@ impl WanEngine {
                     (k_buf_ptr as *const c_void, v_stream_ptr as *const c_void)
                 };
                 let clip_b_stride = if b_ctx == 1 && b > 1 { 0 } else { s_clip * d };
+                let mut image = dinkster_nn::current_attention_step_context();
+                image.site = dinkster_kernels::AttentionSite::ImageCross;
+                let _image_attention = image.install();
                 flash_attn_bf16_strided_out_checked(
                     q_buf_ptr,
                     s_vid * d,
@@ -2934,7 +2941,7 @@ impl WanEngine {
             dk_flux_mlp_act_strided_bf16(
                 qkv_ff_ptr as *const c_void,
                 blk.ffn_0.out_features as i64,
-                lscratch.act_buf,
+                lscratch.scratch.act_buf,
                 blk.ffn_2.in_features as i64,
                 (b * s_vid) as i64,
                 blk.ffn_2.in_features as i32,
@@ -2945,7 +2952,7 @@ impl WanEngine {
                 be,
                 &blk.ffn_2,
                 blk_gpu_ptr,
-                lscratch.act_buf,
+                lscratch.scratch.act_buf,
                 b * s_vid,
                 DType::BF16,
                 InputAct::None,
@@ -2961,7 +2968,7 @@ impl WanEngine {
             if let (Some(rt), Some(h)) = (hook_rt_ref, bh) {
                 rt.exec_site_idx_bf16(
                     h.ffn_2,
-                    lscratch.act_buf,
+                    lscratch.scratch.act_buf,
                     norm_buf_ptr,
                     hook_mid_ptr,
                     b,
@@ -3245,6 +3252,10 @@ impl WanEngine {
             c_i32: s_base.add(off_c_i32) as *mut i32,
             act_buf: s_base.add(off_act_buf) as *mut c_void,
         };
+        let lscratch = LinearWorkspace {
+            scratch: &lscratch,
+            available_bytes: off_act_buf - off_c_i32,
+        };
 
         // 1. Hoist `text_embedding(context)` (+ all 40 layers' `K_ctx, V_ctx` when resident & unhooked)
         self.ensure_hoisted_context(
@@ -3353,7 +3364,7 @@ impl WanEngine {
                     h_orig,
                     w_orig,
                     d,
-                    &lscratch,
+                    lscratch.scratch,
                 )?;
             }
         }
@@ -3433,7 +3444,7 @@ impl WanEngine {
                     s_base.add(off_s2v_glob) as *mut c_void,
                     b * f_p,
                     d,
-                    &lscratch,
+                    lscratch.scratch,
                 )?;
             }
         }
@@ -3462,7 +3473,7 @@ impl WanEngine {
                         w_orig,
                         self.patch_size,
                         d,
-                        &lscratch,
+                        lscratch.scratch,
                     )?;
                 }
             }
@@ -3498,7 +3509,7 @@ impl WanEngine {
                         t3,
                         f_p,
                         d,
-                        &lscratch,
+                        lscratch.scratch,
                     )?;
                 }
             }
@@ -3974,7 +3985,7 @@ impl WanEngine {
                             d,
                             num_heads,
                             head_dim,
-                            &lscratch,
+                            lscratch.scratch,
                         )?;
                     }
                 }
@@ -3999,7 +4010,7 @@ impl WanEngine {
                             d,
                             num_heads,
                             head_dim,
-                            &lscratch,
+                            lscratch.scratch,
                         )?;
                     }
                 }

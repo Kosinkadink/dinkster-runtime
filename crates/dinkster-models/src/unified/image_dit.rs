@@ -239,7 +239,7 @@ impl ManagedResources for UnifiedFluxModel {
     fn host_weights(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
         Declared::Present(self.engine.host_weight_owners())
     }
-    fn adapter_factors(&self) -> Declared<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+    fn adapter_factors(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
         Declared::Absent(Self::NO_ADAPTERS)
     }
     fn leave_workspace_idle(&mut self) -> Declared<()> {
@@ -1607,7 +1607,7 @@ impl ManagedResources for UnifiedQwenImageModel {
     fn host_weights(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
         Declared::Present(self.engine.host_weight_owners())
     }
-    fn adapter_factors(&self) -> Declared<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+    fn adapter_factors(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
         Declared::Absent(Self::NO_ADAPTERS)
     }
     fn leave_workspace_idle(&mut self) -> Declared<()> {
