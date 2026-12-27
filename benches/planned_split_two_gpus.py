@@ -18,9 +18,6 @@ device is granted less than the other. With `require:` such a weights split has 
 refused by the plan and by the sampler with the same reason, and nothing runs in its
 place.
 
-The head splits at low grants run before any split CFG at low grants: in the other
-order the head split does not finish (Kosinkadink/comfy-vibe-station#2911).
-
     CUDA_VISIBLE_DEVICES=<a>,<b> python planned_split_two_gpus.py \
         --models ~/Models --conditioning <dir> --out planned.json
 
