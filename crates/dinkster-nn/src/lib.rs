@@ -1337,6 +1337,60 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
                     assert!(unasked < smallest_weight, "{format} {part:?}: {unasked} bytes without a file");
                 }
             }
+            // A tensor parallel rank packs its rows of each sibling: one run of each
+            // weight's bytes, which are the file's own when the file holds the weight as
+            // it is packed. Such a pack is BF16, and packs these formats.
+            let by_rows = ["int8", "fp8", "bf16", "f32", "f16"].iter().any(|name| format.starts_with(name));
+            for rank in 0..if by_rows && compute == DType::BF16 { 2 } else { 0 } {
+                let pack = |sw: &mut SliceBlobWriter<'_>| {
+                    pack_combined_linears_col_sharded(&st, &["q", "k", "v"], rank, 2, compute, sw)
+                };
+                let mut whole = vec![0u8; 1 << 20];
+                let mut sw = SliceBlobWriter::new(&mut whole);
+                sw.reads_from(st.mapped_addresses(), true);
+                let spec = pack(&mut sw)?;
+                let (len, trace) = (sw.len(), sw.take_trace());
+                drop(sw);
+                let (w_off, packed_as) = match spec.encoding {
+                    LinearEncoding::Dense { dtype: DType::BF16, w_off, .. } => (w_off, "BF16"),
+                    LinearEncoding::Fp8E4M3 { w_off, .. } => (w_off, "F8_E4M3"),
+                    LinearEncoding::Int8ConvRot { w_off, .. } => (w_off, "I8"),
+                    _ => panic!("{format}: rank {rank} packed as another kind of weight"),
+                };
+                let weights: Vec<(&str, &[u8])> = named
+                    .iter()
+                    .filter(|(name, ..)| name.ends_with(".weight"))
+                    .map(|(_, dtype, _, data)| (*dtype, *data))
+                    .collect();
+                let expected: Vec<u8> = weights
+                    .iter()
+                    .flat_map(|(dtype, data)| {
+                        let bytes = if is_dense { converted(compute, dtype, data) } else { data.to_vec() };
+                        let rows = bytes.len() / 2;
+                        bytes[rank * rows..(rank + 1) * rows].to_vec()
+                    })
+                    .collect();
+                let at = w_off..w_off + expected.len();
+                assert!(whole[at.clone()] == expected[..], "{format}: rank {rank} packed wrong");
+                let mut in_file = Vec::new();
+                for (r, file_off) in &trace.in_file {
+                    assert!(
+                        st.mapped_range(*file_off..*file_off + r.len()) == Some(&whole[r.clone()]),
+                        "{format}: rank {rank} bytes {r:?} are not the file's from {file_off}"
+                    );
+                    add_range(&mut in_file, r.clone());
+                }
+                let is_stored = weights.iter().all(|(dtype, _)| *dtype == packed_as);
+                assert_eq!(range_is_covered(&in_file, &at), is_stored, "{format}: rank {rank}");
+                for part in [0..len / 3, len / 3..len] {
+                    let mut buf = vec![0u8; part.len()];
+                    let mut sw = SliceBlobWriter::for_part(&mut buf, part.start, part.clone(), Vec::new());
+                    sw.reads_from(st.mapped_addresses(), false);
+                    pack(&mut sw)?;
+                    assert_eq!(sw.finish_part().len, len, "{format} rank {rank} {part:?}");
+                    assert!(buf == whole[part.clone()], "{format}: rank {rank} bytes {part:?} differ");
+                }
+            }
         }
         drop(st);
         std::fs::remove_file(&path)?;
