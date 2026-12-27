@@ -2492,14 +2492,8 @@ fn sample_with_ranks(
         let config = sequence_config(mode, peers.len() + 1)?;
         model.sequence_velocity(peers, config, shape, eff_aud_t, &conditions)?
     } else if mode == MultiGpuDiffusionMode::Blocks {
-        let run = blocks.unwrap_or_else(|| BlockRun {
-            shares: None,
-            exact: false,
-            keep: false,
-            settled: Box::new(|_| Ok(())),
-        });
-        let windowed = !window_layers.is_empty();
-        block_velocity(model, peers, run, &guider, windowed, shape, eff_aud_t, sigmas, &substeps)?
+        let run = blocks.context("A weights split samples through UniversalMultiGpuEngine::sample_f32")?;
+        block_velocity(model, peers, run, &guider, shape, eff_aud_t, sigmas, &substeps)?
     } else {
         Box::new(|primary, secondary, sigma, cond| {
             predict_on_one_rank(model, primary, secondary, sigma, max_sigma, shape, eff_aud_t, cond)

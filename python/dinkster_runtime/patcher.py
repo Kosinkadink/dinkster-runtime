@@ -251,6 +251,10 @@ def _get_ffi() -> ctypes.CDLL:
             "qwen3vl_encoder_create_on_backends": (
                 [grant, ctypes.POINTER(handle), size, path, path], handle
             ),
+            "llm_engine_create_on_backends": (
+                [grant, ctypes.POINTER(handle), size, path, path, size, size, ctypes.c_float],
+                handle,
+            ),
         }
         for stage in ("vae_engine", "qwen3vl_encoder", "h3_frame_encoder",
                       "minimax_video_vae", "minimax_audio_vae", "wan_text_encoder",
@@ -258,7 +262,7 @@ def _get_ffi() -> ctypes.CDLL:
             signatures[f"{stage}_create"] = ([grant, handle, path], handle)
         for stage in ("diffusion", "flux_text_encoder", "vae_engine", "qwen3vl_encoder",
                       "minimax_video_vae", "minimax_audio_vae", "wan_text_encoder",
-                      "wan_video_vae"):
+                      "wan_video_vae", "llm_engine"):
             signatures[f"{stage}_bind"] = ([grant, handle], ctypes.c_int32)
         for name, (argtypes, restype) in signatures.items():
             function = getattr(lib, f"dk_managed_{name}")
@@ -573,6 +577,16 @@ def _get_ffi() -> ctypes.CDLL:
 
     lib.dk_llm_engine_resident_ram_bytes.argtypes = [ctypes.c_void_p]
     lib.dk_llm_engine_resident_ram_bytes.restype = ctypes.c_size_t
+    lib.dk_llm_engine_dispatch.argtypes = [ctypes.c_void_p]
+    lib.dk_llm_engine_dispatch.restype = ctypes.c_char_p
+    lib.dk_llm_engine_mapped_bytes_by_device.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t
+    ]
+    lib.dk_llm_engine_mapped_bytes_by_device.restype = ctypes.c_size_t
+    lib.dk_llm_engine_weight_owners.argtypes = [ctypes.c_void_p]
+    lib.dk_llm_engine_weight_owners.restype = ctypes.c_void_p
+    lib.dk_llm_engine_park_to_host.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
+    lib.dk_llm_engine_park_to_host.restype = ctypes.c_int32
 
     lib.dk_llm_engine_destroy.argtypes = [ctypes.c_void_p]
     lib.dk_llm_engine_destroy.restype = None
@@ -2619,7 +2633,16 @@ class DinksterLtx2Engine:
 
 
 class DinksterLlmEngine:
-    """Decode on one backend or an ordered tuple of assigned GPUs with mode 'tp' or 'pp'."""
+    """Decode on one backend or an ordered tuple of assigned GPUs with mode 'tp' or 'pp'.
+
+    An engine loaded with `grant=` belongs to managed execution: the grant has to have
+    declared the checkpoint as `qwen3_llm.generation`, and each generation runs under the
+    `grant=` that call passes. Its devices are the grant's, and `mode` is the method
+    `text_encoder_ranks` chose for those weights: `single` for the whole model on one
+    device, `pp` for a pipeline with a stage on each device, in their order and of any
+    kind, or `tp` for a tensor parallel rank on each GPU, which the grant has to have
+    declared with `tp_ranks` of that many. A load the runtime cannot make as asked
+    raises, and nothing stands in for it."""
 
     @staticmethod
     def estimate_generation(
@@ -2668,23 +2691,29 @@ class DinksterLlmEngine:
         rope_theta_override: float = 0.0,
         *,
         mode: str | None = None,
+        grant: ManagedGrant | None = None,
     ) -> None:
         # Encoders with different tokenizers can share this decoder's KV cache and scratch.
         self._lock = Lock()
         self._lib = _get_ffi()
-        self.backends = backend if isinstance(backend, tuple) else (backend,)
+        self.backends = (backend,) if isinstance(backend, DinksterBackend) else tuple(backend)
         handles = (ctypes.c_void_p * len(self.backends))(*(be._handle for be in self.backends))
-        self._handle = self._lib.dk_llm_engine_create_on_backends(
-            handles,
-            len(handles),
-            mode.encode("utf-8") if mode is not None else None,
-            str(checkpoint_path).encode("utf-8"),
-            int(max_seq_len),
-            int(max_prefill_len),
-            float(rope_theta_override),
+        if grant is None:
+            # The whole model on one backend is loaded with no mode.
+            split = mode.encode("utf-8") if mode not in (None, "single") else None
+        else:
+            split = (mode or "single").encode("utf-8")
+        self._handle = _load(
+            self._lib, "llm_engine", grant, handles, len(handles), split,
+            str(checkpoint_path).encode("utf-8"), int(max_seq_len), int(max_prefill_len),
+            float(rope_theta_override), suffix="_on_backends",
         )
-        if not self._handle:
-            _raise_last_err(self._lib, "dk_llm_engine_create_on_backends")
+        # What the model runs as: its `method`, its `parts` in the order of `backends`
+        # with the `device`, `backend` kind, `layers` and `rank` of each, the `handoff`
+        # between them and the `activations` a generation keeps.
+        self.dispatch: dict[str, Any] = json.loads(self._lib.dk_llm_engine_dispatch(self._handle))
+        self._weight_owners = self._lib.dk_llm_engine_weight_owners(self._handle)
+        weakref.finalize(self, self._lib.dk_weight_owners_destroy, self._weight_owners)
 
     @property
     def backend(self) -> DinksterBackend:
@@ -2696,6 +2725,25 @@ class DinksterLlmEngine:
     def resident_ram_bytes(self) -> int:
         with self._lock:
             return self._lib.dk_llm_engine_resident_ram_bytes(self._handle)
+
+    def mapped_bytes_by_rank(self) -> list[int]:
+        """Device bytes each part of the model holds now, in the order of `backends`."""
+        sizes = (ctypes.c_size_t * len(self.backends))()
+        with self._lock:
+            if self._handle:
+                self._lib.dk_llm_engine_mapped_bytes_by_device(self._handle, sizes, len(sizes))
+        return list(sizes)
+
+    def park_to_host(self) -> int:
+        """Take the model's weights off its devices and let go of its KV caches and
+        workspaces. Returns the device bytes freed. The next generation brings the
+        weights back."""
+        freed = ctypes.c_size_t(0)
+        with self._lock:
+            rc = self._lib.dk_llm_engine_park_to_host(self._handle, ctypes.byref(freed))
+        if rc != 0:
+            _raise_last_err(self._lib, "dk_llm_engine_park_to_host")
+        return int(freed.value)
 
     def close(self) -> None:
         with self._lock:
@@ -2719,12 +2767,14 @@ class DinksterLlmEngine:
         min_p: float = 0.0,
         repetition_penalty: float = 1.0,
         presence_penalty: float = 0.0,
+        grant: ManagedGrant | None = None,
     ) -> tuple[list[int], dict[str, Any]]:
         p_len = len(prompt_ids)
         p_arr = (ctypes.c_int32 * p_len)(*(int(x) for x in prompt_ids))
         out_arr = (ctypes.c_int32 * max_new_tokens)()
         m_arr = (ctypes.c_double * 8)()
         with self._lock:
+            _bind(self._lib, "llm_engine", grant, self._handle)
             rc = self._lib.dk_llm_generate_with_penalties(
                 self._handle,
                 ctypes.cast(p_arr, ctypes.POINTER(ctypes.c_int32)),
@@ -6002,7 +6052,9 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         The sample may run on the ranks loaded on `backends`, the first of them as its
         rank zero, or else on the first `granted_devices` ranks. The runtime chooses the
         split from `strategy`, takes the first of those ranks the split uses, and
-        reports its choice to `dispatch`.
+        reports its choice to `dispatch`, again when a later prediction of a preferred
+        weights split moves its cut or leaves it no cut and the sample goes on with one
+        device.
         """
         if min(frames, height, width, audio_frames) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")

@@ -959,6 +959,14 @@ pub unsafe fn p2p_handoff_bf16_activation(
 /// `clique`, which is over the stages' backends in stage order, the copy goes between its
 /// ranks. Stages without one copy through host memory, which is where a backend that
 /// computes in host memory has the bytes already.
+///
+/// # Safety
+///
+/// `src` and `dst` are allocations of at least `bytes` bytes that `src_be` and `dst_be`
+/// compute on: device memory, or host memory for a backend that computes there. Both stay
+/// allocated, and `dst` is neither read nor written by anything else, until the copy has
+/// run: when this returns, or with `chained` when the source stage's stream is next
+/// synchronized. With `chained` the two devices have direct access to each other.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn copy_between_stages(
     clique: Option<&MultiGpuCommClique>,

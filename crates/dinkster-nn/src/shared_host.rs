@@ -482,7 +482,8 @@ struct SharedBlockSlot {
     /// device next lacks them.
     in_file: bool,
     /// What the pack of such a block produced, kept while the pool has room, so that the
-    /// block comes back from this and the checkpoint.
+    /// block comes back from this and the checkpoint. Not kept beside a host copy of the
+    /// whole block, which holds it.
     packed: Option<Arc<PackedBlock>>,
     /// Where the bytes the block's last pack pushed straight from such a checkpoint lie
     /// in it, until a host copy of the block that stays has been made of that pack.
@@ -583,10 +584,15 @@ impl SharedBlockSlot {
             .then(|| PackedFrom { file: trace.file.clone(), in_file: trace.in_file.clone() });
     }
 
-    /// The bytes of the checkpoint that `held` of the block was packed from as they are,
-    /// for the caller that has just put the buffer the block's last pack filled into
-    /// `pieces` to stay. None without such a pack; a later copy is made of a later pack.
-    fn kept_file_bytes(&mut self, held: Range<usize>) -> KeptFileBytes {
+    /// For the caller that has just put the buffer the block's last pack filled into
+    /// `pieces` to stay, holding `held` of the block. A copy that holds the block whole
+    /// holds what its pack produced too, so that is no longer kept beside it. Returns the
+    /// bytes of the checkpoint that `held` was packed from as they are: none without such
+    /// a pack; a later copy is made of a later pack.
+    fn copy_stays(&mut self, held: Range<usize>) -> KeptFileBytes {
+        if self.covers(0, self.packed_len) {
+            self.packed = None;
+        }
         let Some(from) = self.packed_from.take() else {
             return KeptFileBytes { file: FileCachePages::default(), ranges: Vec::new() };
         };
@@ -1093,13 +1099,19 @@ impl SharedHostWeights {
     /// block, when the pool has room for it (`admits_produced`). With the checkpoint it
     /// packs the block again. The pool counts it as it counts a host copy.
     pub(crate) fn keep_produced(&self, i: usize, blob: &[u8], trace: &PackTrace) {
+        // A host copy of the whole block holds what the pack produced already.
+        if self.blocks[i].lock().unwrap().covers(0, blob.len()) {
+            return;
+        }
         let Some(packed) = PackedBlock::new(trace, blob, |bytes| self.admits_produced(bytes)) else {
             return;
         };
         let mut slot = self.blocks[i].lock().unwrap();
         slot.packed_len = blob.len();
         slot.note_pack(trace);
-        if slot.packed.is_none() {
+        // Another holder of these weights may have made a host copy of the block while
+        // the produced bytes were copied out, with no block locked.
+        if slot.packed.is_none() && !slot.covers(0, blob.len()) {
             slot.packed = Some(Arc::new(packed));
         }
     }
@@ -1189,7 +1201,7 @@ impl SharedHostWeights {
             buf: Arc::new(buf),
         }];
         slot.evicted_to_disk = false;
-        let kept = slot.kept_file_bytes(start..start + len);
+        let kept = slot.copy_stays(start..start + len);
         drop(slot);
         kept.leave_file_cache();
     }
@@ -1210,7 +1222,7 @@ impl SharedHostWeights {
             buf: Arc::new(buf),
         }];
         slot.evicted_to_disk = false;
-        let kept = slot.kept_file_bytes(0..len);
+        let kept = slot.copy_stays(0..len);
         drop(slot);
         kept.leave_file_cache();
     }
@@ -1560,7 +1572,7 @@ impl SharedHostWeights {
             }];
             slot.evicted_to_disk = false;
             total_reloaded += piece_len;
-            let kept = slot.kept_file_bytes(need_from..written_len);
+            let kept = slot.copy_stays(need_from..written_len);
             drop(slot);
             kept.leave_file_cache();
         }
@@ -1872,7 +1884,9 @@ impl SharedHostWeights {
                 .flatten();
             let mut slot = self.blocks[i].lock().unwrap();
             let unchanged = !slot.dirty_host_mutation && !slot.merge_lost && slot.packed_len == len;
-            if let (Some(produced), true, None) = (produced, unchanged, &slot.packed) {
+            // Another holder may have made a host copy of the block while this one read it.
+            let lacks_copy = !slot.covers(0, len);
+            if let (Some(produced), true, true, None) = (produced, unchanged, lacks_copy, &slot.packed) {
                 slot.packed = Some(Arc::new(produced));
             }
         }
@@ -1901,7 +1915,7 @@ impl SharedHostWeights {
                 slot.pieces.push(SharedHostPiece { start: 0, len, buf: Arc::new(tmp) });
                 slot.evicted_to_disk = false;
                 let rest = remaining(&slot);
-                let kept = slot.kept_file_bytes(0..len);
+                let kept = slot.copy_stays(0..len);
                 drop(slot);
                 kept.leave_file_cache();
                 // The checkpoint stays open for the block that is staged next.
@@ -3621,7 +3635,24 @@ mod tests {
         assert_eq!(loaded.held_host_bytes(), 0);
         assert_eq!(bytes(loaded.staged_slices(0, 0, 80 * KIB, &staging, whole, None).unwrap()), vec![0xa7; 80 * KIB]);
 
-        drop((staging, loaded, host, watch));
+        // A block that is then read again for every pass keeps a host copy like any
+        // other. The copy holds what the pack produced, so that no longer stays beside
+        // it, and a load that packs the block for a device adds nothing to the copy.
+        let streamed = new_host();
+        let passes = StagingCache::default();
+        let read = |keep| bytes(streamed.staged_slices(0, 0, len, &passes, keep, None).unwrap());
+        assert!(read(Keep::Resident) == blocks[0]);
+        assert_eq!(streamed.held_host_bytes(), produced);
+        drop(passes.lock().unwrap().take());
+        // A host copy counts as what the system maps for it, which is whole huge pages
+        // where the driver maps those.
+        let copy = AccountedHostBuffer::for_repack(len).unwrap().accounted_bytes();
+        assert!(read(Keep::Streamed) == blocks[0]);
+        assert_eq!(streamed.held_host_bytes(), copy);
+        streamed.keep_produced(0, &blob, &trace);
+        assert_eq!(streamed.held_host_bytes(), copy);
+
+        drop((staging, loaded, passes, streamed, host, watch));
         assert_eq!(pool.held_bytes(), base);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
