@@ -396,15 +396,6 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
             return Err(Reason::OneDevice);
         }
         let ring = matches!(request.requested.mode, MultiGpuDiffusionMode::Ring { .. });
-        // Ulysses saves less of a step than Ring and loses that to a rank that reads
-        // weights again: with one it measured slower than a single device. The devices
-        // with room are granted alike, so the whole model fits all of them or none.
-        if let Some(budgets) = self.budgets.filter(|b| {
-            !request.requested.required && !ring && b.granted[self.roomy[0]] < b.whole
-        }) {
-            let rank = budgets.granted.iter().position(|&bytes| bytes < budgets.whole);
-            return Err(Reason::Budget { rank: rank.unwrap_or(0) });
-        }
         // Sequence splitting needs a direct link in both directions between every pair.
         let linked = (1..self.roomy.len())
             .find(|&next| {
@@ -416,6 +407,21 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
             Some(&rank) => Reason::PeerAccess { rank },
             None => self.outside(),
         };
+        // No memory grant lets a split run without a link, so the link is the reason
+        // when a grant stands in the way as well. The sampler is given no budgets and
+        // names the link too.
+        if linked < 2 && matches!(outside, Reason::PeerAccess { .. }) {
+            return Err(outside);
+        }
+        // Ulysses saves less of a step than Ring and loses that to a rank that reads
+        // weights again: with one it measured slower than a single device. The devices
+        // with room are granted alike, so the whole model fits all of them or none.
+        if let Some(budgets) = self.budgets.filter(|b| {
+            !request.requested.required && !ring && b.granted[self.roomy[0]] < b.whole
+        }) {
+            let rank = budgets.granted.iter().position(|&bytes| bytes < budgets.whole);
+            return Err(Reason::Budget { rank: rank.unwrap_or(0) });
+        }
         // Only Ulysses partitions heads. Ring partitions tokens and pads the tail.
         let ranks = if ring {
             Some(linked).filter(|&n| n >= 2)

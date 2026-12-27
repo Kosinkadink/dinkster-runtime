@@ -231,6 +231,11 @@ fn the_devices_with_room_for_the_model_run_a_sample_whatever_order_they_are_offe
     // GPU back to CFG without it.
     assert_eq!(placed(&ulysses, &[100, 400], all), ("sequence", vec![0, 1], String::new()));
     assert_eq!(placed(&ulysses, &[50, 50], all), ("guidance", vec![0, 1], small(0)));
+    // Without a link no grant lets it run, so the link is the reason when both stand in
+    // the way, as it is for the sampler, which selects without budgets.
+    let unlinked = "GPU 1 has no usable direct link to the GPUs before it";
+    assert_eq!(placed(&ulysses, &[50, 50], |_, _| false), ("guidance", vec![0, 1], unlinked.into()));
+    assert_eq!(chosen(&ulysses, 2, |_, _| false), ("guidance", 2, unlinked.into()));
     assert_eq!(placed(&ulysses, &[99, 400], all), ("single", vec![1], small(0)));
     assert_eq!(placed(&ulysses, &[400, 99], all), ("single", vec![0], small(1)));
     assert_eq!(placed(&ulysses, &[100, 99, 100], all), ("sequence", vec![0, 2], small(1)));

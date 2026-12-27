@@ -578,9 +578,9 @@ def flux(args: argparse.Namespace, results: list[dict[str, Any]]) -> None:
     positive, negative = flux_prompts(args)
     cases: list[dict[str, Any]] = [
         {"label": "cfg", "cfg": 3.5, "steps": args.flux_steps},
-        # Flux.1 has no sequence split: a Ring request runs split CFG and says why.
-        {"label": "cfg_fallback_for_ring", "cfg": 3.5, "steps": args.flux_steps,
-         "strategy": "ring"},
+        # A Ring request runs Ring on two devices with a direct link. Without one it
+        # runs split CFG and says why.
+        {"label": "ring", "cfg": 3.5, "steps": args.flux_steps, "strategy": "ring"},
         {"label": "one_prediction", "cfg": 1.0, "steps": args.flux_steps},
     ]
     def run(pair: str, budgets: list[int], backends: tuple[runtime.DinksterBackend, ...]) -> None:
