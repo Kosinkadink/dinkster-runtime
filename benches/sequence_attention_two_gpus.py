@@ -18,9 +18,9 @@ whether the bytes are equal.
 A head split with INT8 runs whole attention for half the heads on each device, and INT8
 rounds per head, so its self-attention equals one device running INT8 where the model
 gives each device its rows in the order one device holds them. INT8 also rounds queries
-in blocks of 128 rows, and a device's own attention, such as Wan's over its text, has
+in blocks of 32 rows, and a device's own attention, such as Wan's over its text, has
 only that device's rows as queries: its blocks start at the device's first row, so the
-whole sample equals one device only when every device holds a multiple of 128 rows.
+whole sample equals one device only when every device holds a multiple of 32 rows.
 Ring rounds each device's keys by themselves and joins the parts, so it is another
 rounding of INT8 attention: the bench records how near it is and fails only below
 `RING_COSINE`, which catches a wrong exchange and is not a measure of quality.
