@@ -252,10 +252,156 @@ pub struct LinearWorkspace<'a> {
     pub available_bytes: usize,
 }
 
+/// The rows of a linear call, and the rows of the call one device makes of the same
+/// sequence. The two differ only when the call holds one rank's share of a sequence that
+/// is divided among ranks. A layer that multiplies some row counts another way than
+/// others chooses by the unsplit count, so the ranks compute what one device computes for
+/// all of the sequence. A `usize` is a call that is not a share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinearRows {
+    rows: usize,
+    unsplit: usize,
+}
+
+impl LinearRows {
+    /// `rows` of a call that one device makes with `unsplit` rows.
+    pub fn share_of(rows: usize, unsplit: usize) -> Self {
+        Self { rows, unsplit }
+    }
+}
+
+impl From<usize> for LinearRows {
+    fn from(rows: usize) -> Self {
+        Self { rows, unsplit: rows }
+    }
+}
+
+/// How an MXFP8 layer multiplies the BF16 rows of a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mxfp8Rows {
+    /// With the GPU's native product, where it has one: `aligned` rows where they lie, a
+    /// whole number of thirty-twos, and the `last` rows after them, fewer than 32, as a
+    /// product of 32 rows in scratch.
+    Native { aligned: usize, last: usize },
+    /// With the weights decoded to the activation type.
+    Decoded,
+}
+
+/// The native product takes rows in whole thirty-twos, so a layer of `k` inputs and `n`
+/// outputs runs it when the unsplit call has such a count. A share then runs it whatever
+/// rows it holds, and decodes where the unsplit call decodes.
+fn mxfp8_rows(rows: LinearRows, k: usize, n: usize) -> Mxfp8Rows {
+    let unsplit = rows.unsplit;
+    if unsplit >= 32 && unsplit % 32 == 0 && k % 32 == 0 && n % 8 == 0 {
+        Mxfp8Rows::Native { aligned: rows.rows & !31, last: rows.rows & 31 }
+    } else {
+        Mxfp8Rows::Decoded
+    }
+}
+
+/// Bytes at `LinearScratch::c_i32` a layer that decodes its weights may use.
+const DEQUANT_SCRATCH_BYTES: usize = 32 << 20;
+
+/// Queues the native MXFP8 product of `aligned + last` BF16 rows at `x` with the weights
+/// at `w` into `dst`, as `Mxfp8Rows::Native` divides them, after `act` (0 none, 1 GELU) on
+/// the rows. Returns false with nothing queued that writes `dst` when the device has no
+/// such product.
+///
+/// A native row's output does not depend on the rows multiplied beside it, so the last
+/// rows equal the ones a product of all the unsplit rows gives them. They are done before
+/// the aligned rows write their scales to the same scratch.
+#[allow(clippy::too_many_arguments)]
+unsafe fn mxfp8_native_product(
+    backend: &CudaBackend,
+    x: *const c_void,
+    act: i32,
+    aligned: usize,
+    last: usize,
+    n: usize,
+    k: usize,
+    w: *const c_void,
+    w_scales_swizzled: *const c_void,
+    bias: *const c_void,
+    dst: *mut c_void,
+    beta: f32,
+    scratch: &LinearScratch,
+    stream: *mut c_void,
+) -> Result<bool> {
+    let scale_cols = (((k >> 5) + 3) >> 2) << 2;
+    let product = |x: *const c_void, q: *mut u8, scales: *mut u8, c: *mut c_void, rows: usize| {
+        let scale_rows = ((rows + 127) >> 7) << 7;
+        if scale_rows != rows {
+            dinkster_hal::memset_async(scales as *mut c_void, 0, scale_rows * scale_cols, stream)?;
+        }
+        dinkster_kernels::dk_mxfp8_quantize_act_swizzled(
+            x,
+            DType::BF16.gemm_code(),
+            act,
+            q,
+            scales,
+            rows as i64,
+            k as i64,
+            stream,
+        );
+        anyhow::Ok(
+            backend
+                .gemm_mxfp8_bf16_raw(
+                    q as *const c_void,
+                    w,
+                    scales as *const c_void,
+                    w_scales_swizzled,
+                    bias,
+                    c,
+                    rows,
+                    n,
+                    k,
+                    1.0,
+                    beta,
+                )
+                .is_ok(),
+        )
+    };
+    if last == 0 {
+        return product(x, scratch.q_act_i8 as *mut u8, scratch.c_i32 as *mut u8, dst, aligned);
+    }
+    // Both products are known to run before either writes `dst`.
+    let planned = |rows: usize| backend.prewarm_gemm(rows, n, k, 6, !bias.is_null()).is_ok();
+    if !planned(32) || (aligned != 0 && !planned(aligned)) {
+        return Ok(false);
+    }
+    let align = |bytes: usize| (bytes + 255) & !255;
+    let o_q = align(128 * scale_cols);
+    let o_x = o_q + align(32 * k);
+    let o_c = o_x + align(32 * k * 2);
+    if o_c + 32 * n * 2 > DEQUANT_SCRATCH_BYTES {
+        bail!("The last {last} rows of a share do not fit the scratch of a layer of {k} inputs and {n} outputs");
+    }
+    let base = scratch.c_i32 as *mut u8;
+    let (x32, c32) = (base.add(o_x), base.add(o_c));
+    let (x_last, dst_last) = ((x as *const u8).add(aligned * k * 2), (dst as *mut u8).add(aligned * n * 2));
+    dinkster_hal::d2d_copy_async(x32 as *mut c_void, x_last as *const c_void, last * k * 2, stream)?;
+    dinkster_hal::memset_async(x32.add(last * k * 2) as *mut c_void, 0, (32 - last) * k * 2, stream)?;
+    if beta != 0.0 {
+        dinkster_hal::d2d_copy_async(c32 as *mut c_void, dst_last as *const c_void, last * n * 2, stream)?;
+        dinkster_hal::memset_async(c32.add(last * n * 2) as *mut c_void, 0, (32 - last) * n * 2, stream)?;
+    }
+    let mut ran = product(x32 as *const c_void, base.add(o_q), base, c32 as *mut c_void, 32)?;
+    if ran {
+        dinkster_hal::d2d_copy_async(dst_last as *mut c_void, c32 as *const c_void, last * n * 2, stream)?;
+        if aligned != 0 {
+            ran = product(x, scratch.q_act_i8 as *mut u8, scratch.c_i32 as *mut u8, dst, aligned)?;
+        }
+    }
+    if !ran {
+        bail!("A planned MXFP8 product of {aligned} and {last} rows did not run");
+    }
+    Ok(true)
+}
+
 /// A full projection writes directly to its destination. A partial projection
 /// also needs the packed output after the aligned weights, before the next activation.
 fn dequant_columns(m: usize, k: usize, n: usize) -> Result<usize> {
-    const BYTES: usize = 32 << 20;
+    const BYTES: usize = DEQUANT_SCRATCH_BYTES;
     if n <= BYTES / (2 * k) {
         return Ok(n);
     }
@@ -341,7 +487,7 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
         LinearEncoding::MxFp8 {
             bias_out_off, svd, ..
         } => {
-            if m >= 32 && m % 32 == 0 && spec.in_features % 32 == 0 && spec.out_features % 8 == 0 {
+            if mxfp8_rows(m.into(), spec.in_features, spec.out_features) != Mxfp8Rows::Decoded {
                 if backend
                     .prewarm_gemm(
                         m,
@@ -1991,7 +2137,7 @@ pub unsafe fn exec_linear(
     spec: &LinearSpec,
     blob_gpu_base: *const c_void,
     x: *const c_void,
-    m: usize,
+    m: impl Into<LinearRows>,
     act_dtype: DType,
     input_act: InputAct,
     rms_w_ptr: *const c_void,
@@ -2003,8 +2149,8 @@ pub unsafe fn exec_linear(
     out: *mut c_void,
     scratch: &LinearScratch,
 ) -> Result<()> {
-    exec_linear_with_workspace(
-        backend, spec, blob_gpu_base, x, m, act_dtype, input_act, rms_w_ptr, rms_eps, epilogue,
+    exec_linear_rows(
+        backend, spec, blob_gpu_base, x, m.into(), act_dtype, input_act, rms_w_ptr, rms_eps, epilogue,
         residual_in_out, gate_or_scale, seg_ids, out, &LinearWorkspace { scratch, available_bytes: 0 },
     )
 }
@@ -2015,7 +2161,7 @@ pub unsafe fn exec_linear_with_workspace(
     spec: &LinearSpec,
     blob_gpu_base: *const c_void,
     x: *const c_void,
-    m: usize,
+    m: impl Into<LinearRows>,
     act_dtype: DType,
     input_act: InputAct,
     rms_w_ptr: *const c_void,
@@ -2027,6 +2173,31 @@ pub unsafe fn exec_linear_with_workspace(
     out: *mut c_void,
     workspace: &LinearWorkspace<'_>,
 ) -> Result<()> {
+    exec_linear_rows(
+        backend, spec, blob_gpu_base, x, m.into(), act_dtype, input_act, rms_w_ptr, rms_eps, epilogue,
+        residual_in_out, gate_or_scale, seg_ids, out, workspace,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn exec_linear_rows(
+    backend: &CudaBackend,
+    spec: &LinearSpec,
+    blob_gpu_base: *const c_void,
+    x: *const c_void,
+    rows: LinearRows,
+    act_dtype: DType,
+    input_act: InputAct,
+    rms_w_ptr: *const c_void,
+    rms_eps: f32,
+    epilogue: EpilogueMode,
+    residual_in_out: *mut c_void,
+    gate_or_scale: *const f32,
+    seg_ids: *const i32,
+    out: *mut c_void,
+    workspace: &LinearWorkspace<'_>,
+) -> Result<()> {
+    let m = rows.rows;
     let scratch = workspace.scratch;
     let stream = backend.compute_stream();
     let n = spec.out_features;
@@ -2985,7 +3156,9 @@ pub unsafe fn exec_linear_with_workspace(
             svd,
             ..
         } => {
+            // A share follows the unsplit call, which has more rows than one.
             if m == 1
+                && rows.unsplit == 1
                 && act_dtype == DType::BF16
                 && svd.is_none()
                 && (epilogue == EpilogueMode::None || epilogue == EpilogueMode::AddResidual)
@@ -3024,41 +3197,21 @@ pub unsafe fn exec_linear_with_workspace(
             // Ultra-fast path on Blackwell (`sm_120+`) when no SVD residual is attached:
             // fuse `None` / `GeluTanh` directly into vectorized `dk_mxfp8_quantize_act_swizzled`
             // (eliminating the full `[M, K]` BF16 DRAM round-trip on `ffn.2`) and run hardware `VEC32_UE8M0` GEMM!
-            if svd.is_none()
-                && smooth_ptr.is_null()
-                && act_dtype == DType::BF16
-                && matches!(input_act, InputAct::None | InputAct::GeluTanh)
-                && m >= 32
-                && (m & 31) == 0
-                && (k & 31) == 0
-                && (n & 7) == 0
-            {
-                let kb = k >> 5;
-                let sc_rows = ((m + 127) >> 7) << 7;
-                let sc_cols = ((kb + 3) >> 2) << 2;
-                if sc_rows != m {
-                    dinkster_hal::memset_async(
-                        scratch.c_i32 as *mut c_void,
-                        0,
-                        sc_rows * sc_cols,
-                        stream,
-                    )?;
-                }
+            let native = match mxfp8_rows(rows, k, n) {
+                Mxfp8Rows::Native { aligned, last } if act_dtype == DType::BF16 => Some((aligned, last)),
+                _ => None,
+            };
+            if let (Some((aligned, last)), true) = (
+                native,
+                svd.is_none()
+                    && smooth_ptr.is_null()
+                    && matches!(input_act, InputAct::None | InputAct::GeluTanh),
+            ) {
                 let fused_act = if input_act == InputAct::GeluTanh {
                     1
                 } else {
                     0
                 };
-                dinkster_kernels::dk_mxfp8_quantize_act_swizzled(
-                    x,
-                    act_dtype.gemm_code(),
-                    fused_act,
-                    scratch.q_act_i8 as *mut u8,
-                    scratch.c_i32 as *mut u8,
-                    m as i64,
-                    k as i64,
-                    stream,
-                );
                 let (epi_dst, beta, post) = gemm_target(
                     epilogue,
                     residual_in_out,
@@ -3067,22 +3220,22 @@ pub unsafe fn exec_linear_with_workspace(
                     m * n * act_dtype.byte_size(),
                     stream,
                 )?;
-                if backend
-                    .gemm_mxfp8_bf16_raw(
-                        scratch.q_act_i8 as *const c_void,
-                        w_ptr as *const c_void,
-                        scratch.c_i32 as *const c_void,
-                        swiz_sc_ptr as *const c_void,
-                        b_out_ptr,
-                        epi_dst,
-                        m,
-                        n,
-                        k,
-                        1.0,
-                        beta,
-                    )
-                    .is_ok()
-                {
+                if mxfp8_native_product(
+                    backend,
+                    x,
+                    fused_act,
+                    aligned,
+                    last,
+                    n,
+                    k,
+                    w_ptr as *const c_void,
+                    swiz_sc_ptr as *const c_void,
+                    b_out_ptr,
+                    epi_dst,
+                    beta,
+                    scratch,
+                    stream,
+                )? {
                     return apply_post_gemm_epilogue(
                         epi_dst as *const c_void,
                         m,
@@ -3137,47 +3290,23 @@ pub unsafe fn exec_linear_with_workspace(
 
             // Fast path on Blackwell (`sm_120+`) for pre-evaluated input activations (`SwiGlu` / `RmsNorm` / `SVD`):
             let mut ran_hw_mxfp8 = false;
-            if act_dtype == DType::BF16 && m >= 32 && (m & 31) == 0 && (k & 31) == 0 && (n & 7) == 0
-            {
-                let kb = k >> 5;
-                let sc_rows = ((m + 127) >> 7) << 7;
-                let sc_cols = ((kb + 3) >> 2) << 2;
-                if sc_rows != m {
-                    dinkster_hal::memset_async(
-                        scratch.c_i32 as *mut c_void,
-                        0,
-                        sc_rows * sc_cols,
-                        stream,
-                    )?;
-                }
-                dinkster_kernels::dk_mxfp8_quantize_act_swizzled(
+            if let Some((aligned, last)) = native {
+                ran_hw_mxfp8 = mxfp8_native_product(
+                    backend,
                     x_eff,
-                    act_dtype.gemm_code(),
                     0,
-                    scratch.q_act_i8 as *mut u8,
-                    scratch.c_i32 as *mut u8,
-                    m as i64,
-                    k as i64,
+                    aligned,
+                    last,
+                    n,
+                    k,
+                    w_ptr as *const c_void,
+                    swiz_sc_ptr as *const c_void,
+                    b_out_ptr,
+                    epi_dst,
+                    beta,
+                    scratch,
                     stream,
-                );
-                if backend
-                    .gemm_mxfp8_bf16_raw(
-                        scratch.q_act_i8 as *const c_void,
-                        w_ptr as *const c_void,
-                        scratch.c_i32 as *const c_void,
-                        swiz_sc_ptr as *const c_void,
-                        b_out_ptr,
-                        epi_dst,
-                        m,
-                        n,
-                        k,
-                        1.0,
-                        beta,
-                    )
-                    .is_ok()
-                {
-                    ran_hw_mxfp8 = true;
-                }
+                )?;
             }
 
             if !ran_hw_mxfp8 {
@@ -3484,7 +3613,7 @@ pub unsafe fn exec_linear_with_workspace(
                     &part.spec,
                     blob_gpu_base,
                     x_eff,
-                    m,
+                    rows,
                     act_dtype,
                     InputAct::None,
                     std::ptr::null(),
@@ -5221,6 +5350,183 @@ mod tests {
         shares.extend(run(m / 2..m)?);
         let differing = together.iter().zip(&shares).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         assert_eq!(differing, 0, "of {} outputs", m * n);
+        Ok(())
+    }
+
+    /// Ranks that each hold a share of a sequence give an MXFP8 layer the rows of the
+    /// unsplit call, and the layer multiplies a share as it multiplies all of the sequence:
+    /// natively where the unsplit rows are whole thirty-twos, whatever rows the share
+    /// holds, and decoded where they are not, even if the share's are. The two products
+    /// differ in most outputs, so only then are the shares the rows one GPU computes. A
+    /// call that is not a share multiplies by its own rows, as it did. A GPU without the
+    /// native product decodes everything and has nothing to check here.
+    #[test]
+    fn an_mxfp8_share_multiplies_as_the_unsplit_call_does() -> Result<()> {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(1 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        let stream = be.compute_stream();
+        let (most, n, k) = (4096usize, 1024usize, 2048usize);
+        let mut state = 2374u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        // FP8 E4M3 weights from 1/8 to 15 of either sign, and values from -2 to 2.
+        let weights: Vec<u8> =
+            (0..n * k).map(|_| (next() & 0x80 | (4 + (next() >> 3) % 7) << 3 | next() & 7) as u8).collect();
+        let mut values = |count: usize| -> Vec<bf16> {
+            (0..count).map(|_| bf16::from_f32(next() as f32 / (1u32 << 22) as f32 - 2.0)).collect()
+        };
+        let rows = values(most * k);
+        let residual = values(most * n);
+        let bias = values(n);
+        let norm: Vec<bf16> = values(k).iter().map(|v| bf16::from_f32(1.0 + v.to_f32() / 16.0)).collect();
+        let align = |bytes: usize| (bytes + 4095) & !4095;
+        let mut at = 0usize;
+        let mut place = |bytes: usize| {
+            let o = at;
+            at += align(bytes);
+            o
+        };
+        let o_e8m0 = place(n * k) + n * k;
+        place(n * k / 32);
+        let o_bias = place(n * 2);
+        let o_norm = place(k * 2);
+        let o_x = place(most * k * 2);
+        let o_residual = place(most * n * 2);
+        let o_out = place(most * n * 2);
+        let o_fp8_rows = place(most * k);
+        // The activated rows, and behind them the product an epilogue finishes.
+        let o_act = place(align(most * k * 2) + most * n * 2);
+        // What every caller gives a layer that decodes its weights.
+        let o_scratch = place(DEQUANT_SCRATCH_BYTES);
+        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, at)?;
+        ws.upload_slice(0, &weights, stream)?;
+        // A scale of two to the power zero for every 32 weights, in either order of blocks.
+        ws.upload_slice(o_e8m0, &vec![127u8; n * k / 32], stream)?;
+        ws.upload_slice(o_bias, &bias, stream)?;
+        ws.upload_slice(o_norm, &norm, stream)?;
+        // The layer of `outputs` outputs from the weights' row `first` on.
+        let layer = |first: usize, outputs: usize| LinearSpec {
+            out_features: outputs,
+            in_features: k,
+            encoding: LinearEncoding::MxFp8 {
+                w_e4m3_off: first * k,
+                scale_e8m0_off: o_e8m0,
+                swizzled_scale_off: o_e8m0,
+                bias_f32_off: None,
+                bias_out_off: Some(o_bias + first * 2),
+                svd: None,
+            },
+        };
+        let spec = layer(0, n);
+        let scratch = LinearScratch {
+            q_act_i8: ws.ptr_offset(o_fp8_rows).cast(),
+            row_scales: std::ptr::null_mut(),
+            c_i32: ws.ptr_offset(o_scratch).cast(),
+            act_buf: ws.ptr_offset(o_act),
+        };
+        if be.prewarm_gemm(32, n, k, 6, true).is_err() {
+            return Ok(());
+        }
+        let queue = |spec: &LinearSpec, rows: LinearRows, act: InputAct, epilogue: EpilogueMode| unsafe {
+            let residual = match epilogue {
+                EpilogueMode::None => std::ptr::null_mut(),
+                _ => ws.ptr_offset(o_residual),
+            };
+            exec_linear(
+                &be,
+                spec,
+                ws.ptr_offset(0),
+                ws.ptr_offset(o_x),
+                rows,
+                DType::BF16,
+                act,
+                ws.ptr_offset(o_norm),
+                1e-6,
+                epilogue,
+                residual,
+                std::ptr::null(),
+                std::ptr::null(),
+                ws.ptr_offset(o_out),
+                &scratch,
+            )
+        };
+        let hold = |held: &std::ops::Range<usize>| -> Result<()> {
+            ws.upload_slice(o_x, &rows[held.start * k..held.end * k], stream)?;
+            ws.upload_slice(o_residual, &residual[held.start * n..held.end * n], stream)
+        };
+        // The outputs of `held` rows multiplied as a share of `unsplit` rows, or as a call
+        // of their own without it.
+        let run_layer = |spec: &LinearSpec, held: std::ops::Range<usize>, unsplit: Option<usize>, act, epilogue| {
+            hold(&held)?;
+            let rows = unsplit.map_or(held.len().into(), |unsplit| LinearRows::share_of(held.len(), unsplit));
+            queue(spec, rows, act, epilogue)?;
+            be.sync_compute()?;
+            ws.download_vec::<bf16>(o_out, held.len() * n)
+        };
+        let run = |held, unsplit, act, epilogue| run_layer(&spec, held, unsplit, act, epilogue);
+        let bits = |outputs: &[bf16]| outputs.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for act in [InputAct::None, InputAct::GeluTanh, InputAct::RmsNorm] {
+            for epilogue in [EpilogueMode::None, EpilogueMode::AddResidual, EpilogueMode::AddBeforeRound] {
+                let case = format!("{act:?}, {epilogue:?}");
+                // 4096 rows multiply natively and 4095 decoded.
+                let native = bits(&run(0..most, None, act, epilogue)?);
+                let decoded = bits(&run(0..most - 1, None, act, epilogue)?);
+                let of = |whole: &[u16], held: &std::ops::Range<usize>| whole[held.start * n..held.end * n].to_vec();
+                assert_ne!(native[..n], decoded[..n], "{case}: one product for both row counts");
+                // Three ranks hold 1366 rows of the 4096 each, the last two of padding;
+                // shares of 24 rows and of one have no whole thirty-two.
+                for held in [0..1366, 1366..2732, 2732..most, most - 24..most, most - 1..most] {
+                    let share = bits(&run(held.clone(), Some(most), act, epilogue)?);
+                    assert!(share == of(&native, &held), "{case}: rows {held:?} of {most}");
+                }
+                // Two ranks hold 2048 of the 4095, the last one of padding.
+                for held in [0..2048, 2048..most - 1, most - 2..most - 1] {
+                    let share = bits(&run(held.clone(), Some(most - 1), act, epilogue)?);
+                    assert!(share == of(&decoded, &held), "{case}: rows {held:?} of {}", most - 1);
+                }
+                // Calls of the same lengths that are not shares.
+                let alone = bits(&run(0..1366, None, act, epilogue)?);
+                assert!(alone == of(&decoded, &(0..1366)), "{case}: 1366 rows alone");
+                let alone = bits(&run(0..2048, None, act, epilogue)?);
+                assert!(alone == of(&native, &(0..2048)), "{case}: 2048 rows alone");
+            }
+        }
+
+        // Layers that share an input pass the unsplit rows on to each of them.
+        let part = |first: usize| MixedSiblingPart { col_offset: first, spec: layer(first, n / 2) };
+        let siblings = LinearSpec {
+            out_features: n,
+            in_features: k,
+            encoding: LinearEncoding::MixedSiblings { parts: vec![part(0), part(n / 2)] },
+        };
+        let plain = (InputAct::None, EpilogueMode::None);
+        let native = bits(&run_layer(&siblings, 0..most, None, plain.0, plain.1)?);
+        let share = bits(&run_layer(&siblings, 0..1366, Some(most), plain.0, plain.1)?);
+        assert!(share == native[..1366 * n], "siblings");
+
+        // A share recorded in a graph multiplies the same each time the graph runs.
+        let held = 1366..2732;
+        let expected = bits(&run(held.clone(), Some(most), InputAct::GeluTanh, EpilogueMode::None)?);
+        be.begin_graph_capture()?;
+        let queued =
+            queue(&spec, LinearRows::share_of(held.len(), most), InputAct::GeluTanh, EpilogueMode::None);
+        let graph = be.end_graph_capture()?;
+        queued?;
+        for pass in 0..2 {
+            ws.upload_slice(o_out, &vec![0u16; held.len() * n], stream)?;
+            be.launch_graph(&graph)?;
+            be.sync_compute()?;
+            let replayed = bits(&ws.download_vec::<bf16>(o_out, held.len() * n)?);
+            assert!(replayed == expected, "pass {pass} of the recorded share");
+        }
         Ok(())
     }
 
