@@ -7,6 +7,7 @@
 use anyhow::Result;
 use dinkster_hal::multigpu::MultiGpuCommClique;
 use dinkster_hal::{BackendKind, BackendRegistry, CudaBackend};
+use dinkster_models::unified::{DiffusionConditioning, DiffusionTensorShape};
 use dinkster_nn::Usp2dConfig;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -50,7 +51,7 @@ impl Tensors {
             let start = data_len;
             let count = shape.iter().product::<usize>();
             data_len += count * 4;
-            let scale = name.contains("norm") && !name.ends_with(".bias");
+            let scale = name.contains("norm") && !name.ends_with(".bias") && shape.len() == 1;
             for _ in 0..if values { count } else { 0 } {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let noise = (state >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
@@ -174,6 +175,37 @@ pub fn write_tiny_flux(name: &str, heads: usize) -> PathBuf {
     tensors.write(name, true)
 }
 
+/// Writes a Qwen-Image transformer of two blocks with `heads` attention heads of 128 and
+/// patches of 2 by 2. Six heads make about 45 million weights.
+pub fn write_tiny_qwen_image(name: &str, heads: usize) -> PathBuf {
+    let dim = heads * 128;
+    let mut tensors = Tensors::default();
+    tensors.linear("img_in", dim, PATCH);
+    tensors.tensor("txt_norm.weight", &[TEXT_DIM]);
+    tensors.linear("txt_in", dim, TEXT_DIM);
+    tensors.linear("time_text_embed.timestep_embedder.linear_1", dim, 256);
+    tensors.linear("time_text_embed.timestep_embedder.linear_2", dim, dim);
+    for block in 0..2 {
+        let block = format!("transformer_blocks.{block}");
+        for modulation in ["img_mod.1", "txt_mod.1"] {
+            tensors.linear(&format!("{block}.{modulation}"), 6 * dim, dim);
+        }
+        for projection in ["to_q", "to_k", "to_v", "add_q_proj", "add_k_proj", "add_v_proj", "to_out.0", "to_add_out"] {
+            tensors.linear(&format!("{block}.attn.{projection}"), dim, dim);
+        }
+        for norm in ["norm_q", "norm_k", "norm_added_q", "norm_added_k"] {
+            tensors.tensor(&format!("{block}.attn.{norm}.weight"), &[128]);
+        }
+        for mlp in ["img_mlp", "txt_mlp"] {
+            tensors.linear(&format!("{block}.{mlp}.net.0.proj"), 4 * dim, dim);
+            tensors.linear(&format!("{block}.{mlp}.net.2"), dim, 4 * dim);
+        }
+    }
+    tensors.linear("norm_out.linear", 2 * dim, dim);
+    tensors.linear("proj_out", PATCH, dim);
+    tensors.write(name, true)
+}
+
 /// Values that differ from one element to the next in every direction.
 pub fn values(count: usize, seed: usize) -> Vec<f32> {
     (0..count).map(|at| (((at + seed) * 2_654_435_761) % 1999) as f32 / 999.5 - 1.0).collect()
@@ -216,4 +248,81 @@ pub fn clique(
 ) -> Result<Arc<MultiGpuCommClique>> {
     let bytes = config.required_large_cap_bytes(1, tokens, heads, heads, 128);
     MultiGpuCommClique::new(backends, 16384, bytes)
+}
+
+/// Heads of a model whose text and image tokens `uneven_shares_match_one_rank` divides:
+/// two ranks and three can each take whole heads.
+pub const SPLIT_HEADS: usize = 6;
+
+/// Checks that a model of `SPLIT_HEADS` heads predicts the same with its text and image
+/// tokens divided among ranks as on one rank, for text and images that do not divide
+/// among the ranks. `prompt` makes the conditioning of a prompt of so many tokens.
+/// `predict` returns the prediction of one rank for `None`, and of the ranks of a split
+/// for its configuration.
+pub fn uneven_shares_match_one_rank(
+    prompt: impl Fn(usize) -> DiffusionConditioning,
+    mut predict: impl FnMut(
+        Option<Usp2dConfig>,
+        &[f32],
+        DiffusionTensorShape,
+        &DiffusionConditioning,
+    ) -> Result<Vec<f32>>,
+) -> Result<()> {
+    // Neither the text nor the patch rows divide among the ranks, and nearly every share
+    // ends inside a patch row. 38 text tokens and 13 rows of 11 patches are 181 tokens,
+    // enough that the order a head is handed its keys in shows in its sums: two ranks
+    // hold 91 with one row of padding after the last, three hold 61 with two and four
+    // hold 46 with three. Seven text tokens and five rows of three patches are 22: two
+    // ranks hold 11 without padding. Eight text tokens and three rows of five patches,
+    // the last row half outside the latent, are 23.
+    for (text, height, width) in [(38, 26, 22), (7, 10, 6), (8, 5, 10)] {
+        let cond = prompt(text);
+        let shape = DiffusionTensorShape::bchw(1, LATENT_CHANNELS, height, width);
+        let latent = values(shape.c * shape.h * shape.w, 3);
+        let whole = predict(None, &latent, shape, &cond)?;
+        assert!(whole.iter().all(|value| value.is_finite()));
+        let mut run = |heads: usize, ring: usize, fp8: bool| {
+            predict(Some(Usp2dConfig::new(heads, ring, fp8)?), &latent, shape, &cond)
+        };
+        let case = |heads: usize, ring: usize| {
+            format!("{text} text tokens and a latent of {height} by {width} on {heads} by {ring} ranks")
+        };
+
+        // Ulysses gives each rank whole heads, exchanges BF16 and hands every head its
+        // keys in the order one rank holds them, the padding last. Each pass here has
+        // ranks that meet through memory of its own, so none may replay what an earlier
+        // one recorded.
+        for heads in [2, 3] {
+            for pass in ["first", "second"] {
+                assert_eq!(run(heads, 1, false)?, whole, "{}, {pass} pass", case(heads, 1));
+            }
+        }
+        // Ring joins the parts of each sum in another order, and FP8 rounds what it
+        // sends to three bits. One BF16 step at the largest value is 0.0044 of it: Ring
+        // lands within 0.011 of one rank on an RTX 4070 Ti and FP8 within 0.035.
+        for (heads, ring) in [(1, 2), (1, 3), (1, 4), (2, 2), (2, 1), (3, 1)] {
+            let exact = run(heads, ring, false)?;
+            assert!(difference(&exact, &whole) < 0.02, "{}", case(heads, ring));
+            let packed = run(heads, ring, true)?;
+            assert!(difference(&packed, &whole) < 0.05, "{} with FP8", case(heads, ring));
+            assert_ne!(packed, exact, "FP8 transfers left the prediction as it was");
+        }
+    }
+
+    // A linear layer rounds one row another way than it rounds several. Three text
+    // tokens leave the second of two ranks one, so its text is within a step of one
+    // rank's and no longer the same.
+    let shape = DiffusionTensorShape::bchw(1, LATENT_CHANNELS, 10, 6);
+    let latent = values(shape.c * shape.h * shape.w, 3);
+    let config = Usp2dConfig::new(2, 1, false)?;
+    let cond = prompt(3);
+    let whole = predict(None, &latent, shape, &cond)?;
+    let one_row = predict(Some(config), &latent, shape, &cond)?;
+    assert!(difference(&one_row, &whole) < 0.02, "a rank with one text token");
+
+    // Every rank holds text and image tokens, so one text token is refused for two.
+    let refused = predict(Some(config), &latent, shape, &prompt(1)).unwrap_err();
+    let words = format!("{refused:#}");
+    assert!(words.contains("1 and 15 tokens leave one of 2 ranks without a token of both"), "{words}");
+    Ok(())
 }

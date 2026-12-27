@@ -190,7 +190,8 @@ impl WeightSpec {
 
     /// `demand`, with the traits of the diffusion model the weights sample with, or
     /// `None` for weights that do not sample. Both are read from one opening of the
-    /// checkpoint: Flux and Wan state the attention heads of their sequence splits there.
+    /// checkpoint: Flux, Qwen-Image and Wan state the attention heads of their sequence
+    /// splits there.
     pub fn planned(
         &self,
         schedule: Option<SampleSchedule>,
@@ -258,7 +259,8 @@ impl WeightSpec {
                 }
             }
             Self::QwenImageDiffusion { path } => {
-                let (total, streamed, largest) = QwenImageEngine::host_weight_capacity(path)?;
+                let ((total, streamed, largest), heads) = QwenImageEngine::host_plan(path)?;
+                sequence_heads = Some(heads);
                 HostDemand { total, streamed, largest, ..Default::default() }
             }
             Self::Qwen25VlText { path } => {

@@ -6,13 +6,14 @@ use anyhow::Result;
 use dinkster_hal::{BackendKind, CudaBackend};
 use dinkster_models::flux::FluxEngine;
 use dinkster_models::host_demand::WeightSpec;
+use dinkster_models::qwen_image::QwenImageEngine;
 use dinkster_models::unified::{
     select_ranks, sequence_config, DiffusionModel, RankRequest, SamplingStrategy, UnifiedFluxModel,
-    UnifiedWanModel,
+    UnifiedQwenImageModel, UnifiedWanModel,
 };
 use dinkster_models::wan::WanEngine;
 use std::path::Path;
-use support::{write_tiny_flux, write_tiny_wan, write_wan_header, HEADS};
+use support::{write_tiny_flux, write_tiny_qwen_image, write_tiny_wan, write_wan_header, HEADS};
 
 /// The heads `weights` state for their sequence split, read with their host layout from
 /// one opening of the checkpoint.
@@ -44,7 +45,14 @@ fn a_checkpoint_states_the_heads_its_sequence_split_divides() -> Result<()> {
     assert_eq!(loaded.sequence_heads(), Some(HEADS));
     assert_eq!(heads(WeightSpec::Flux1Diffusion { path: flux.clone() })?, Some(HEADS));
 
-    for path in [wan, animate, flux] {
+    let qwen_image = write_tiny_qwen_image("qwen-image-heads", HEADS);
+    let engine = QwenImageEngine::load(&backend, &qwen_image)?;
+    let loaded = UnifiedQwenImageModel::new(backend.clone(), engine);
+    assert_eq!(loaded.sequence_heads(), Some(HEADS));
+    let weights = WeightSpec::QwenImageDiffusion { path: qwen_image.clone() };
+    assert_eq!(heads(weights)?, Some(HEADS));
+
+    for path in [wan, animate, flux, qwen_image] {
         std::fs::remove_file(path)?;
     }
     Ok(())
