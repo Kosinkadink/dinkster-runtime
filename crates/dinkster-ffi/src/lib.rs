@@ -169,7 +169,9 @@ pub struct DkLtx2EngineHandle {
 }
 
 pub struct DkLlmEngineHandle {
-    pub engine: Qwen3LlmWorkgroup,
+    /// What the model runs as (`dk_llm_engine_dispatch`).
+    dispatch: CString,
+    pub(crate) execution: managed::Execution<Qwen3LlmWorkgroup>,
 }
 
 pub struct DkUnetEngineHandle {
@@ -2091,35 +2093,101 @@ pub unsafe extern "C" fn dk_llm_engine_create_on_backends(
     max_prefill_len: usize,
     rope_theta_override: f32,
 ) -> *mut DkLlmEngineHandle {
-    let res = (|| -> Result<DkLlmEngineHandle> {
+    into_handle((|| {
         let backends = assigned_backends(handles, count)?;
         let mode = llm_mode(count, mode)?;
         let ckpt = cstr_to_str(ckpt_path)?;
-        let opts = LlmLoadOptions {
-            max_seq_len: max_seq_len.max(256),
-            max_prefill_len: max_prefill_len.max(64),
-            rope_theta_override: if rope_theta_override > 0.0 {
-                Some(rope_theta_override)
-            } else {
-                None
-            },
-            rms_norm_eps_override: None,
-        };
+        let opts = llm_options(max_seq_len, max_prefill_len, rope_theta_override);
         let engine = Qwen3LlmWorkgroup::load_on_backends(backends, mode, Path::new(ckpt), &opts)?;
-        Ok(DkLlmEngineHandle { engine })
+        llm_handle(engine, Keep::Ungranted)
+    })())
+}
+
+/// The lengths a language model is loaded for, as the exports that load one are given
+/// them: at least 256 tokens in all and 64 in a prompt, and the checkpoint's own rotary
+/// base unless `rope_theta_override` is above zero.
+pub(crate) fn llm_options(
+    max_seq_len: usize,
+    max_prefill_len: usize,
+    rope_theta_override: f32,
+) -> LlmLoadOptions {
+    LlmLoadOptions {
+        max_seq_len: max_seq_len.max(256),
+        max_prefill_len: max_prefill_len.max(64),
+        rope_theta_override: (rope_theta_override > 0.0).then_some(rope_theta_override),
+        rms_norm_eps_override: None,
+    }
+}
+
+/// The handle of a loaded language model, kept as `keep` says.
+pub(crate) fn llm_handle(engine: Qwen3LlmWorkgroup, keep: Keep) -> Result<DkLlmEngineHandle> {
+    Ok(DkLlmEngineHandle {
+        dispatch: text_encoder::dispatch_json(&engine.dispatch())?,
+        execution: keep.hold(engine),
+    })
+}
+
+/// What the model runs as, as `dk_qwen3vl_encoder_dispatch` gives it for an encoder:
+/// `single` for the whole model, `pp` for the stages of a pipeline or `tp` for tensor
+/// parallel ranks, with each part's device, layers and rank. Null for a null handle.
+#[no_mangle]
+pub unsafe extern "C" fn dk_llm_engine_dispatch(h: *const DkLlmEngineHandle) -> *const c_char {
+    h.as_ref().map_or(std::ptr::null(), |handle| handle.dispatch.as_ptr())
+}
+
+/// Writes the device bytes each part of the model holds now to `out`, which has room for
+/// `room` of them, in the order of the model's devices: its weights, its KV cache and
+/// workspace, and its share of what connects the parts. Returns how many parts the model
+/// has.
+#[no_mangle]
+pub unsafe extern "C" fn dk_llm_engine_mapped_bytes_by_device(
+    h: &DkLlmEngineHandle,
+    out: *mut usize,
+    room: usize,
+) -> usize {
+    text_encoder::write_parts(&h.execution.at_rest().mapped_bytes_by_part(), out, room)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dk_llm_engine_weight_owners(h: &DkLlmEngineHandle) -> *mut DkWeightOwners {
+    weight_owners(h.execution.at_rest().host_weight_owners())
+}
+
+/// Takes the model's weights off its devices and lets go of its KV caches and
+/// workspaces. Writes the device bytes freed to `out_freed_bytes`. The next generation
+/// brings the weights back.
+#[no_mangle]
+pub unsafe extern "C" fn dk_llm_engine_park_to_host(
+    h: *mut DkLlmEngineHandle,
+    out_freed_bytes: *mut usize,
+) -> i32 {
+    let res = (|| -> Result<()> {
+        let handle = h.as_mut().context("Null DkLlmEngineHandle")?;
+        let freed = handle.execution.at_rest_mut().park()?;
+        if !out_freed_bytes.is_null() {
+            *out_freed_bytes = freed;
+        }
+        Ok(())
     })();
     match res {
-        Ok(h) => Box::into_raw(Box::new(h)),
+        Ok(()) => 0,
         Err(e) => {
             set_err(&e);
-            std::ptr::null_mut()
+            -1
         }
     }
 }
 
+/// Host memory attributable to the model now: the host copies of its weights, and what
+/// it computes in on a backend that computes in host memory.
 #[no_mangle]
 pub unsafe extern "C" fn dk_llm_engine_resident_ram_bytes(h: *const DkLlmEngineHandle) -> usize {
-    h.as_ref().map_or(0, |handle| handle.engine.resident_ram_bytes())
+    h.as_ref().map_or(0, |handle| {
+        let model = handle.execution.at_rest();
+        let weights: usize =
+            model.host_weight_owners().iter().map(|owner| owner.held_host_bytes()).sum();
+        weights + model.host_workspace_bytes()
+    })
 }
 
 #[no_mangle]
@@ -2144,10 +2212,6 @@ pub unsafe extern "C" fn dk_llm_generate(
     out_gen_ids_ptr: *mut i32,
     out_metrics_f64_8: *mut f64, // [load_s, prefill_ms, decode_ms, prefill_tok_s, decode_tok_s, ms_per_tok, eff_gb_s, whole_graph_flag]
 ) -> i32 {
-    if let Err(e) = ensure_no_managed_call(Ungranted::Call) {
-        set_err(&e);
-        return -1;
-    }
     dk_llm_generate_with_penalties(
         h, prompt_ids_ptr, prompt_len, max_new_tokens, do_sample, temperature, top_k, top_p,
         seed, out_gen_ids_ptr, out_metrics_f64_8, 0.0, 1.0, 0.0,
@@ -2173,10 +2237,12 @@ pub unsafe extern "C" fn dk_llm_generate_with_penalties(
     presence_penalty: f32,
 ) -> i32 {
     let res = (|| -> Result<()> {
-        ensure_no_managed_call(Ungranted::Call)?;
         if h.is_null() || prompt_ids_ptr.is_null() || out_gen_ids_ptr.is_null() {
             bail!("Null pointer passed to dk_llm_generate");
         }
+        // A model loaded under a grant generates under the grant bound for this call, and
+        // one loaded without a grant only while no managed call is open.
+        let (_running, engine) = (*h).execution.run()?;
         let prompt = std::slice::from_raw_parts(prompt_ids_ptr, prompt_len);
         let sp = LlmSamplingParams {
             max_new_tokens,
@@ -2191,7 +2257,7 @@ pub unsafe extern "C" fn dk_llm_generate_with_penalties(
             stop_tokens: Vec::new(),
             truncate_at_eos: false,
         };
-        let r = (*h).engine.generate(prompt, &sp)?;
+        let r = engine.generate(prompt, &sp)?;
         std::ptr::copy_nonoverlapping(
             r.generated_ids.as_ptr(),
             out_gen_ids_ptr,
