@@ -4183,9 +4183,24 @@ fn pack_combined_linears_col_sharded_pieces(
     }
     let first_spec = st.module_quant_spec(prefixes[0])?;
     let (_, in_features) = st.linear_logical_shape(prefixes[0])?;
+    let mixed_tela = prefixes.len() > 1 && prefixes.iter().any(|p| st.contains(&format!("{p}.q_weight")));
+    if mixed_tela || !fused_widths.is_empty() {
+        // The dense fallback converts storage values, not block scales or residuals.
+        for &p in prefixes {
+            match st.module_quant_spec(p)? {
+                QuantSpec::TelaW4A8 { .. } => continue,
+                QuantSpec::Unquantized(_) | QuantSpec::Int8Tensorwise { .. }
+                | QuantSpec::Float8E4M3 { .. } | QuantSpec::NvFp4 { .. } => {}
+                other => bail!("Unsupported column-sharded projection {p}: {other:?}"),
+            }
+            if ["svd_down", "proj_down", "lora_down"].iter().any(|key| st.contains(&format!("{p}.{key}"))) {
+                bail!("Unsupported column-sharded correction at {p}");
+            }
+        }
+    }
     // A Tela projection has its own smoothing and correction, even when its
     // siblings share a different encoding. Pack each with its own metadata.
-    if prefixes.len() > 1 && prefixes.iter().any(|p| st.contains(&format!("{p}.q_weight"))) {
+    if mixed_tela {
         let mut parts = Vec::new();
         let mut col_offset = 0;
         for &p in prefixes {

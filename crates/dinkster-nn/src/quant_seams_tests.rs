@@ -256,6 +256,7 @@ fn tela_fused_shards_take_their_own_queries_keys_and_values() {
     for i in 0..8 {
         dense[i * 64] = bf16::from_f32(i as f32 + 1.);
     }
+    let mx = br#"{"format":"mxfp8"}"#;
     write_safetensors(&path, &[
         ("a.qkv.q_weight", "U8", &[8, 32], &codes),
         ("a.qkv.w_scale", "F16", &[8, 1], bytemuck::cast_slice(&scales)),
@@ -265,6 +266,9 @@ fn tela_fused_shards_take_their_own_queries_keys_and_values() {
         ("a.o.weight", "BF16", &[64, 4], &[0; 512]),
         ("b.qkv.weight", "BF16", &[8, 64], bytemuck::cast_slice(&dense)),
         ("b.o.weight", "BF16", &[64, 4], &[0; 512]),
+        ("mx.weight", "F8_E4M3", &[128, 64], &[0x38; 128 * 64]),
+        ("mx.weight_scale", "U8", &[128, 4], &[128; 512]),
+        ("mx.comfy_quant", "U8", &[mx.len()], mx),
     ]);
     let st = SafetensorsFile::open(&path).unwrap();
     let group = ProjectionGroup::resolve(&st, "a", "qkv", &["q", "k", "v"], "o", 64).unwrap();
@@ -285,6 +289,8 @@ fn tela_fused_shards_take_their_own_queries_keys_and_values() {
     let mut b = BlobBuilder::with_capacity(0);
     let fused = dense_group.pack(&st, DType::BF16, tp, &mut b).unwrap();
     let mixed = pack_combined_linears_col_sharded(&st, &["a.qkv", "b.qkv"], 1, 2, DType::BF16, &mut b).unwrap();
+    // A dense conversion would turn the MXFP8 weight 1 * 2 into 1.
+    assert!(pack_combined_linears_col_sharded(&st, &["a.qkv", "mx"], 1, 2, DType::BF16, &mut b).is_err());
     let blob = b.finish_vec();
     let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
     weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
