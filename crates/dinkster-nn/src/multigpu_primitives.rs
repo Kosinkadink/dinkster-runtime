@@ -102,9 +102,8 @@ pub fn estimate_sharded_linear_bytes(
             k /= world_size;
         }
         // Input splits replicate the full channel vector and rank zero keeps the bias.
-        let align = |bytes: usize| bytes.next_multiple_of(256);
-        let bias = if st.contains(&format!("{prefix}.bias")) { align(n * 4) } else { 0 };
-        return Ok(align(n * (k * bits / 8)) + align(n * (k / group_size)) + align(n * 4)
+        let bias = if st.contains(&format!("{prefix}.bias")) { align256(n * 4) } else { 0 };
+        return Ok(align256(n * (k * bits / 8)) + align256(n * (k / group_size)) + align256(n * 4)
             + bias + if bits == 3 { 256 } else { 0 });
     }
     // Add 64 KiB slack for replicated per-output-channel scales/biases on `RowShardAllReduce`

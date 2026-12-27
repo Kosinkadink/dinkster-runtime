@@ -1249,12 +1249,33 @@ fn linear_packers_pack_a_part_of_a_block_without_producing_the_rest() -> Result<
                 })
             })
             .collect();
-        let entries: Vec<RawSafetensorEntry<'_>> = named
+        let mut entries: Vec<RawSafetensorEntry<'_>> = named
             .iter()
             .map(|(name, dtype, shape, data)| RawSafetensorEntry { name, dtype, shape, data })
             .collect();
         let path = dir.join(format!("{format}.safetensors"));
         write_raw_safetensors(&path, &[], &entries)?;
+        if *format == "w3a8" {
+            let fitted = floats(8, -1.25);
+            entries.iter_mut().find(|e| e.name == "v.weight_codebook").unwrap().data = &fitted;
+            let mixed = dir.join("fitted.safetensors");
+            write_raw_safetensors(&mixed, &[], &entries)?;
+            let st = SafetensorsFile::open(&mixed)?;
+            let mut blob = BlobBuilder::with_capacity(0);
+            let spec = pack_combined_linears_col_sharded(&st, &["q", "v"], 1, 2, DType::BF16, &mut blob)?;
+            let LinearEncoding::MixedSiblings { parts } = spec.encoding else {
+                panic!("distinct W3 tables shared one lookup");
+            };
+            let bytes = blob.finish_vec();
+            for (part, name) in parts.iter().zip(["q", "v"]) {
+                let LinearEncoding::W4A8ConvRot { codebook_f32_off: Some(off), .. } = part.spec.encoding else {
+                    panic!("missing W3 table");
+                };
+                assert_eq!(&bytes[off..off + 32], st.bytes(&format!("{name}.weight_codebook"))?);
+            }
+            drop(st);
+            std::fs::remove_file(mixed)?;
+        }
         let st = SafetensorsFile::open(&path)?;
         let smallest_weight = named
             .iter()
@@ -3629,6 +3650,46 @@ pub fn pack_combined_linears<S: BlobSink>(
     Ok(spec)
 }
 
+fn grouped_siblings_match(st: &SafetensorsFile, prefixes: &[&str], first: &QuantSpec) -> Result<bool> {
+    let QuantSpec::AsymW4A8Int8 { bits, group_size, convrot_groupsize } = *first else {
+        return Ok(false);
+    };
+    let table = |p: &str| st.read_f32_vec(&format!("{p}.weight_codebook"));
+    for &p in &prefixes[1..] {
+        if !matches!(st.module_quant_spec(p)?, QuantSpec::AsymW4A8Int8 {
+            bits: b, group_size: g, convrot_groupsize: r
+        } if (b, g, r) == (bits, group_size, convrot_groupsize))
+            || (bits == 3 && table(p)? != table(prefixes[0])?)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn pack_mixed_siblings(
+    prefixes: &[&str],
+    in_features: usize,
+    mut pack: impl FnMut(&str) -> Result<LinearSpec>,
+) -> Result<LinearSpec> {
+    let mut parts = Vec::with_capacity(prefixes.len());
+    let mut col_offset = 0usize;
+    for &p in prefixes {
+        let spec = pack(p)?;
+        if spec.in_features != in_features {
+            bail!("pack_combined_linears `{p}`: in_features={} != expected {in_features}", spec.in_features);
+        }
+        let out_n = spec.out_features;
+        parts.push(MixedSiblingPart { col_offset, spec });
+        col_offset += out_n;
+    }
+    Ok(LinearSpec {
+        out_features: col_offset,
+        in_features,
+        encoding: LinearEncoding::MixedSiblings { parts },
+    })
+}
+
 fn pack_combined_linear_pieces<S: BlobSink>(
     st: &SafetensorsFile,
     prefixes: &[&str],
@@ -3782,17 +3843,7 @@ fn pack_combined_linear_pieces<S: BlobSink>(
             group_size,
             convrot_groupsize,
             bits,
-        } if prefixes.iter().all(|p| {
-            matches!(
-                st.module_quant_spec(p),
-                Ok(QuantSpec::AsymW4A8Int8 {
-                    group_size: gs,
-                    convrot_groupsize: cg,
-                    bits: width
-                }) if gs == group_size && cg == convrot_groupsize && width == bits
-            ) && (bits != 3 || st.read_f32_vec(&format!("{p}.weight_codebook")).ok()
-                == st.read_f32_vec(&format!("{}.weight_codebook", prefixes[0])).ok())
-        }) =>
+        } if grouped_siblings_match(st, prefixes, &first_spec)? =>
         {
             let mut total_out = 0usize;
             for &p in prefixes {
@@ -4131,29 +4182,9 @@ fn pack_combined_linear_pieces<S: BlobSink>(
                 },
             })
         }
-        _ => {
-            // Heterogeneous siblings (e.g. `fp8mixed`, `nvfp4-mixed`, `Q4_K` + `Q6_K` GGUF, or distinct `input_scale`s):
-            // keep each sibling in its native compact encoding and scatter columns on execution!
-            let mut parts = Vec::with_capacity(prefixes.len());
-            let mut col_offset = 0usize;
-            for &p in prefixes {
-                let spec = pack_linear(st, p, compute_dtype, None, builder)?;
-                if spec.in_features != in_features {
-                    bail!(
-                        "pack_combined_linears `{p}`: in_features={} != expected {in_features}",
-                        spec.in_features
-                    );
-                }
-                let out_n = spec.out_features;
-                parts.push(MixedSiblingPart { col_offset, spec });
-                col_offset += out_n;
-            }
-            Ok(LinearSpec {
-                out_features: col_offset,
-                in_features,
-                encoding: LinearEncoding::MixedSiblings { parts },
-            })
-        }
+        _ => pack_mixed_siblings(prefixes, in_features, |p| {
+            pack_linear(st, p, compute_dtype, None, builder)
+        }),
     }
 }
 
@@ -4216,10 +4247,6 @@ fn pack_grouped_shard(
     for &p in prefixes {
         let (n, cols) = st.linear_logical_shape(p)?;
         if cols != k || (!split_inputs && n % world_size != 0)
-            || !matches!(st.module_quant_spec(p)?, QuantSpec::AsymW4A8Int8 {
-                bits: b, group_size: g, convrot_groupsize: r
-            } if (b, g, r) == (bits, group_size, convrot_groupsize))
-            || (bits == 3 && st.read_f32_vec(&format!("{p}.weight_codebook"))? != st.read_f32_vec(&format!("{first}.weight_codebook"))?)
             || ["svd_down", "proj_down", "lora_down"].iter().any(|key| st.contains(&format!("{p}.{key}")))
         {
             bail!("Incompatible grouped tensor shard at {p}");
@@ -4292,7 +4319,19 @@ fn pack_combined_linears_col_sharded_pieces(
         prefixes.iter().map(|p| st.bytes(&format!("{p}.weight"))).collect()
     };
     if prefixes.iter().any(|p| matches!(st.module_quant_spec(p), Ok(QuantSpec::AsymW4A8Int8 { bits: 3 | 5 | 6, .. }))) {
-        return pack_grouped_shard(st, prefixes, rank, world_size, false, builder);
+        if grouped_siblings_match(st, prefixes, &first_spec)? {
+            return pack_grouped_shard(st, prefixes, rank, world_size, false, builder);
+        }
+        // Independently fitted W3 tables cannot share the fused kernel's single lookup table.
+        return pack_mixed_siblings(prefixes, in_features, |p| {
+            if !matches!(st.module_quant_spec(p)?, QuantSpec::AsymW4A8Int8 { bits: 3 | 5 | 6, .. }) {
+                bail!("Incompatible grouped tensor shard at {p}");
+            }
+            let start = builder.next_offset();
+            let spec = pack_grouped_shard(st, &[p], rank, world_size, false, builder)?;
+            note_linear_op(builder, start, &spec);
+            Ok(spec)
+        });
     }
 
     let same_pqs = {
