@@ -262,7 +262,9 @@ class DinksterQwenImageSampler(_DiffusionRanks):
         the model samples with its own. The sample may run on the ranks loaded on
         `backends`, the first of them as its rank zero, or else on the first
         `granted_devices` ranks. The runtime chooses the split from `strategy`, takes
-        the first of those ranks the split uses, and reports its choice to `dispatch`.
+        the first of those ranks the split uses, and reports its choice to `dispatch`,
+        again when a later prediction of a preferred weights split moves its cut or
+        leaves it no cut and the sample goes on with one device.
         """
         if min(height, width) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")

@@ -981,7 +981,8 @@ fn sequence_ranks_share_substeps_and_independent_audio_guidance() -> Result<()> 
         assert_eq!(first.mesh, Some((1, 2, fp8)));
     }
     // Borrowed models have no engine that gives them their other blocks back.
-    assert!(run(&mut [&mut first, &mut second], MultiGpuDiffusionMode::Blocks).is_err());
+    let refused = run(&mut [&mut first, &mut second], MultiGpuDiffusionMode::Blocks).err();
+    assert!(refused.is_some_and(|error| format!("{error:#}").contains("weights split")));
     assert_eq!(result.final_video_latent, expected.final_video_latent);
     assert_eq!(result.final_audio_latent, expected.final_audio_latent);
     Ok(())
@@ -1630,7 +1631,8 @@ fn ranks_that_split_their_blocks_run_whole_in_the_step_calls_after() -> Result<(
         )
     };
     // One step is no weights split. Each rank of a split CFG step runs every block.
-    assert!(step(&group, MultiGpuDiffusionMode::Blocks).is_err());
+    let refused = step(&group, MultiGpuDiffusionMode::Blocks).err();
+    assert!(refused.is_some_and(|error| format!("{error:#}").contains("weights split")));
     step(&group, MultiGpuDiffusionMode::Guidance)?;
     let ranks = block_ranks_of(&mut group);
     assert!(ranks.iter().all(|rank| rank.0.is_none() && rank.2.last() == Some(&(0..8))));

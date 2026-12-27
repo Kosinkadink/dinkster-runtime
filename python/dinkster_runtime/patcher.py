@@ -5572,9 +5572,7 @@ def sampling_ranks(
     each device of the split. Required shares run the cut they name, each device ending at
     the block nearest its share, or the sample fails when a device cannot hold its blocks.
     Preferred shares may run a cut the devices' memory moved; the sample's dispatch reason
-    then names the cut that ran and the one the shares ask for. A sample reports its
-    dispatch again when a later prediction moves that cut or leaves a preference no cut,
-    which then runs on one device.
+    then names the cut that ran and the one the shares ask for.
     """
     lib = _get_ffi()
     chosen: list[tuple[int, str, str]] = []
@@ -6051,7 +6049,9 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         The sample may run on the ranks loaded on `backends`, the first of them as its
         rank zero, or else on the first `granted_devices` ranks. The runtime chooses the
         split from `strategy`, takes the first of those ranks the split uses, and
-        reports its choice to `dispatch`.
+        reports its choice to `dispatch`, again when a later prediction of a preferred
+        weights split moves its cut or leaves it no cut and the sample goes on with one
+        device.
         """
         if min(frames, height, width, audio_frames) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")

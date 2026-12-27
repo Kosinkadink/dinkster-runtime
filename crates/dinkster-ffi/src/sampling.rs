@@ -1398,6 +1398,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
     progress: Option<extern "C" fn(usize, usize) -> bool>,
     dispatch: Option<extern "C" fn(usize, *const c_char) -> bool>,
 ) -> i32 {
+    let mut told: Option<(usize, String)> = None;
     sample_conditioned_av(
         handle,
         Ok((0..granted).collect()),
@@ -1430,10 +1431,16 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
         cancelled,
         progress,
         |ranks, split, _| {
-            if let Some(callback) = dispatch {
-                let split = std::ffi::CString::new(split)?;
-                ensure!(callback(ranks, split.as_ptr()), "Sampling dispatch callback failed");
+            // This callback takes no reason, so a report that differs only in its
+            // reason would repeat the one before it.
+            if told == Some((ranks, split.to_owned())) {
+                return Ok(());
             }
+            if let Some(callback) = dispatch {
+                let name = std::ffi::CString::new(split)?;
+                ensure!(callback(ranks, name.as_ptr()), "Sampling dispatch callback failed");
+            }
+            told = Some((ranks, split.to_owned()));
             Ok(())
         },
     )

@@ -1402,7 +1402,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
     if mode == MultiGpuDiffusionMode::Blocks {
         // The engine keeps a split's cut for its next sample and gives its ranks their
         // other blocks back; borrowed models have no one to do that.
-        bail!("A weights split samples through UniversalMultiGpuEngine::sample_f32");
+        bail!("A sample over borrowed models cannot run a weights split");
     }
     sample_gang(
         ranks,
@@ -1421,8 +1421,7 @@ pub fn sample_diffusion_gang_borrowed_f32(
 }
 
 /// `sample_diffusion_gang_borrowed_f32`. `blocks` is what a weights split is asked to
-/// run and whom it tells. Any other sample runs its ranks whole, also those that hold
-/// only their blocks of an earlier weights split.
+/// run and whom it tells.
 #[allow(clippy::too_many_arguments)]
 fn sample_gang(
     ranks: &mut [&mut dyn DiffusionModel],
@@ -1451,10 +1450,6 @@ fn sample_gang(
     }
     let sampling = SamplingRanks(ranks);
     let ranks = &mut *sampling.0;
-    if mode != MultiGpuDiffusionMode::Blocks {
-        let all = ranks.len();
-        block_split::lift_block_windows(ranks, all)?;
-    }
     let Some(negative) = split_guidance(
         mode,
         ranks.len(),
