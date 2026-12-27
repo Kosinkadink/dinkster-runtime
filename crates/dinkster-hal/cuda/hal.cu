@@ -2917,14 +2917,21 @@ static void destroy_plan_descs(CachedGemmPlan* plan) {
 
 constexpr int kMaxHeur = 16;
 
-// Describes the product `key` names in `plan` and asks the library for its algorithms.
-// False leaves `plan` without descriptors.
+// Whether products of this type exclude algorithms that sum the inputs in parts.
+static bool sums_whole(int dtype_code) {
+    return dtype_code == 9 || dtype_code == 4;
+}
+
+// Describes the product `key` names in `plan` and asks the library for its algorithms:
+// with `in_parts`, also for those that sum the inputs in parts where the type excludes
+// them. False leaves `plan` without descriptors.
 static bool query_plan(
     DkCudaContext* ctx,
     const PlanKey& key,
     CachedGemmPlan* plan,
     cublasLtMatmulHeuristicResult_t* heur,
-    int* returned
+    int* returned,
+    bool in_parts = false
 ) {
     const int64_t M = key.m, N = key.n, K = key.k;
     const int dtype_code = key.dtype_code;
@@ -3009,7 +3016,7 @@ static bool query_plan(
     cublasLtMatmulPreference_t pref = nullptr;
     lt.pref_create(&pref);
     cublasStatus_t st = lt.pref_set_attr(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ctx->lt_workspace_bytes, sizeof(ctx->lt_workspace_bytes));
-    if (st == CUBLAS_STATUS_SUCCESS && (dtype_code == 9 || dtype_code == 4)) {
+    if (st == CUBLAS_STATUS_SUCCESS && sums_whole(dtype_code) && !in_parts) {
         // A column tile can otherwise round partial sums to BF16 or change
         // the order of FP32 additions when the available scratch space changes.
         // An FP8 product can otherwise sum in parts at some row counts and not
@@ -3067,20 +3074,30 @@ static CachedGemmPlan* get_or_create_plan(
 
     CachedGemmPlan plan{};
     cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
-    int returned = 0;
-    if (!query_plan(ctx, key, &plan, heur, &returned)) return nullptr;
-    int n_valid = 0;
-    for (int i = 0; i < returned && n_valid < kMaxHeur; ++i) {
-        if (heur[i].state == CUBLAS_STATUS_SUCCESS && heur[i].workspaceSize <= ctx->lt_workspace_bytes) {
-            plan.candidates[n_valid] = heur[i].algo;
-            plan.candidate_ws[n_valid] = heur[i].workspaceSize;
-            ++n_valid;
+    // The algorithms the library has for the product that fit the workspace. With none,
+    // `plan` is left without descriptors.
+    auto candidates = [&](bool in_parts) {
+        int returned = 0;
+        if (!query_plan(ctx, key, &plan, heur, &returned, in_parts)) return 0;
+        int n_valid = 0;
+        for (int i = 0; i < returned && n_valid < kMaxHeur; ++i) {
+            if (heur[i].state == CUBLAS_STATUS_SUCCESS && heur[i].workspaceSize <= ctx->lt_workspace_bytes) {
+                plan.candidates[n_valid] = heur[i].algo;
+                plan.candidate_ws[n_valid] = heur[i].workspaceSize;
+                ++n_valid;
+            }
         }
+        if (n_valid == 0) destroy_plan_descs(&plan);
+        return n_valid;
+    };
+    int n_valid = candidates(false);
+    if (n_valid == 0 && sums_whole(dtype_code)) {
+        // The library has no algorithm that sums whole for some products, such as one
+        // output with a bias at 8192 or more inputs on some GPUs. Those run summed in
+        // parts instead of failing.
+        n_valid = candidates(true);
     }
-    if (n_valid == 0) {
-        destroy_plan_descs(&plan);
-        return nullptr;
-    }
+    if (n_valid == 0) return nullptr;
 
     plan.key = key;
     plan.algo = plan.candidates[0];

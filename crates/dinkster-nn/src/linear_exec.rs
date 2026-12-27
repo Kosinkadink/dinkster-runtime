@@ -4812,6 +4812,85 @@ mod tests {
         Ok(())
     }
 
+    /// A layer of one output with a bias and many inputs runs, with dense weights and with
+    /// FP8 weights decoded whole. Some GPUs have no algorithm that rounds such a product
+    /// once, and it then runs with one that sums in parts. Every row holds three ones and
+    /// the weights and the bias are ones, so every output is 4 either way.
+    #[test]
+    fn a_layer_of_one_output_with_a_bias_runs() -> Result<()> {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(1 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        let stream = be.compute_stream();
+        let (m, k) = (64usize, 12288usize);
+        let mut row = vec![bf16::ZERO; k];
+        for at in [0, k / 2, k - 1] {
+            row[at] = bf16::ONE;
+        }
+        let o_w = m * k * 2;
+        let o_fp8 = o_w + k * 2;
+        let o_scale = o_fp8 + k;
+        let o_bias = o_scale + 256;
+        let o_out = o_bias + 256;
+        let o_decoded = o_out + 256;
+        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, o_decoded + k * 2 + m * k * 2)?;
+        ws.upload_slice(0, &row.repeat(m), stream)?;
+        ws.upload_slice(o_w, &vec![bf16::ONE; k], stream)?;
+        // 0x38 is one in FP8 E4M3.
+        ws.upload_slice(o_fp8, &vec![0x38u8; k], stream)?;
+        ws.upload_slice(o_scale, &[1.0f32], stream)?;
+        ws.upload_slice(o_bias, &[bf16::ONE], stream)?;
+        let scratch = LinearScratch {
+            q_act_i8: std::ptr::null_mut(),
+            row_scales: std::ptr::null_mut(),
+            c_i32: ws.ptr_offset(o_decoded).cast(),
+            act_buf: ws.ptr_offset(o_decoded + k * 2),
+        };
+        for encoding in [
+            LinearEncoding::Dense { dtype: DType::BF16, w_off: o_w, bias_off: Some(o_bias) },
+            LinearEncoding::Fp8E4M3 {
+                w_off: o_fp8,
+                w_scale_f32_off: o_scale,
+                w_scale_is_scalar: true,
+                input_scale_f32_off: None,
+                bias_f32_off: None,
+                bias_out_off: Some(o_bias),
+                full_precision_mm: true,
+                svd: None,
+            },
+        ] {
+            let spec = LinearSpec { out_features: 1, in_features: k, encoding };
+            unsafe {
+                exec_linear(
+                    &be,
+                    &spec,
+                    ws.ptr_offset(0),
+                    ws.ptr_offset(0),
+                    m,
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    0.0,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ws.ptr_offset(o_out),
+                    &scratch,
+                )?;
+            }
+            be.sync_compute()?;
+            let got = ws.download_vec::<bf16>(o_out, m)?;
+            assert!(got.iter().all(|v| v.to_f32() == 4.0), "{:?}: {got:?}", spec.encoding);
+        }
+        Ok(())
+    }
+
     #[test]
     fn fp8_column_tiles_leave_the_next_activation_intact() -> Result<()> {
         let _device = dinkster_hal::device_test_guard();
