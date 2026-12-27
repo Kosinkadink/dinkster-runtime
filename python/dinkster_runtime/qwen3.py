@@ -1,5 +1,6 @@
 """Single-turn Qwen3 text generation for Dinkster's Generate Text node."""
 
+import copy
 import json
 
 
@@ -22,6 +23,15 @@ class Qwen3TextEncoder:
             raise ValueError("Missing Qwen3 chat tokens")
         self.engine = get_engine()
         self._dinkster_resident_refs = (self.engine,)
+
+    def with_execution_preferences(self, **preferences):
+        """This model for a caller that asked how its engine is laid out: the same
+        tokenizer and assets over the engine its `with_execution_preferences` returns,
+        held as the resident this one is."""
+        other = copy.copy(self)
+        other.engine = self.engine.with_execution_preferences(**preferences)
+        other._dinkster_resident_owner = getattr(self, "_dinkster_resident_owner", self)
+        return other
 
     def tokenize(self, prompt, *, skip_template, thinking, system_prompt, image, audio, video,
                  images, audios, videos, min_length):
