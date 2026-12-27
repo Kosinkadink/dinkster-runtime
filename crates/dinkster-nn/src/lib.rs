@@ -1561,12 +1561,13 @@ pub enum LinearEncoding {
         svd: Option<SvdResidualSpec>,
     },
     W4A8ConvRot {
+        bits: usize,
         group_size: usize,
         convrot_groupsize: usize,
         w_q4_off: usize,
         s_rel_e4m3_off: usize,
         s_channel_f32_off: usize,
-        codebook16_f32_off: usize,
+        codebook_f32_off: Option<usize>,
         bias_f32_off: Option<usize>,
         bias_out_off: Option<usize>,
         svd: Option<SvdResidualSpec>,
@@ -1743,7 +1744,7 @@ impl LinearSpec {
                 w_q4_off,
                 s_rel_e4m3_off,
                 s_channel_f32_off,
-                codebook16_f32_off,
+                codebook_f32_off,
                 bias_f32_off,
                 bias_out_off,
                 svd,
@@ -1752,7 +1753,9 @@ impl LinearSpec {
                 *w_q4_off += delta;
                 *s_rel_e4m3_off += delta;
                 *s_channel_f32_off += delta;
-                *codebook16_f32_off += delta;
+                if let Some(cb) = codebook_f32_off {
+                    *cb += delta;
+                }
                 if let Some(b) = bias_f32_off {
                     *b += delta;
                 }
@@ -1841,8 +1844,9 @@ pub fn estimate_packed_linear_bytes(
                 align(n * k * compute_dtype.byte_size())
             }
         }
-        QuantSpec::AsymW4A8Int8 { group_size, .. } => {
-            align(n * (k / 2)) + align(n * (k / group_size.max(1))) + align(n * 4) + 256
+        QuantSpec::AsymW4A8Int8 { group_size, bits, .. } => {
+            align(n * (k * bits / 8)) + align(n * (k / group_size)) + align(n * 4)
+                + if bits <= 4 { 256 } else { 0 }
         }
         QuantSpec::Float8E4M3 { .. } => align(n * k) + align(n * 4) + 256,
         QuantSpec::Int8Tensorwise { .. } => align(n * k) + align(n * 4),
@@ -2958,6 +2962,19 @@ fn record_spec_scratch_shapes(builder: &mut impl BlobSink, spec: &LinearSpec) {
     }
 }
 
+fn pack_grouped_codebook(st: &SafetensorsFile, prefix: &str, bits: usize, builder: &mut impl BlobSink) -> Result<Option<usize>> {
+    if bits > 4 {
+        return Ok(None);
+    }
+    let key = format!("{prefix}.weight_codebook");
+    let levels = if st.contains(&key) {
+        st.read_f32_vec(&key)?
+    } else {
+        DEFAULT_W4A8_CODEBOOK16.to_vec()
+    };
+    Ok(Some(builder.push_pod(&levels)))
+}
+
 fn pack_linear_pieces(
     st: &SafetensorsFile,
     prefix: &str,
@@ -3387,22 +3404,13 @@ fn pack_linear_pieces(
             convrot_groupsize,
             bits,
         } => {
-            if bits != 4 {
-                bail!("AsymW4A8Int8 currently supports 4-bit weights, got {bits}-bit at {prefix}");
-            }
             let raw_q = st.bytes(&format!("{prefix}.weight"))?;
             let w_q4_off = builder.push_aligned(raw_q);
             let raw_s_rel = st.bytes(&format!("{prefix}.weight_s_rel"))?;
             let s_rel_e4m3_off = builder.push_aligned(raw_s_rel);
             let s_chan = st.read_f32_vec(&format!("{prefix}.weight_s_channel"))?;
             let s_channel_f32_off = builder.push_pod(&s_chan);
-            let cb_key = format!("{prefix}.weight_codebook");
-            let cb_vec = if st.contains(&cb_key) {
-                st.read_f32_vec(&cb_key)?
-            } else {
-                DEFAULT_W4A8_CODEBOOK16.to_vec()
-            };
-            let codebook16_f32_off = builder.push_pod(&cb_vec);
+            let codebook_f32_off = pack_grouped_codebook(st, prefix, bits, builder)?;
 
             let (bias_f32_off, bias_out_off) = if has_bias {
                 let bf32 = builder.push_pod(&st.read_f32_vec(&bias_key)?);
@@ -3427,12 +3435,13 @@ fn pack_linear_pieces(
                 out_features,
                 in_features,
                 encoding: LinearEncoding::W4A8ConvRot {
+                    bits,
                     group_size,
                     convrot_groupsize,
                     w_q4_off,
                     s_rel_e4m3_off,
                     s_channel_f32_off,
-                    codebook16_f32_off,
+                    codebook_f32_off,
                     bias_f32_off,
                     bias_out_off,
                     svd,
@@ -3733,25 +3742,30 @@ fn pack_combined_linear_pieces<S: BlobSink>(
         QuantSpec::AsymW4A8Int8 {
             group_size,
             convrot_groupsize,
-            bits: 4,
+            bits,
         } if prefixes.iter().all(|p| {
             matches!(
                 st.module_quant_spec(p),
                 Ok(QuantSpec::AsymW4A8Int8 {
                     group_size: gs,
                     convrot_groupsize: cg,
-                    bits: 4
-                }) if gs == group_size && cg == convrot_groupsize
-            )
+                    bits: width
+                }) if gs == group_size && cg == convrot_groupsize && width == bits
+            ) && (bits != 3 || st.read_f32_vec(&format!("{p}.weight_codebook")).ok()
+                == st.read_f32_vec(&format!("{}.weight_codebook", prefixes[0])).ok())
         }) =>
         {
             let mut total_out = 0usize;
             for &p in prefixes {
-                total_out += st.linear_logical_shape(p)?.0;
+                let (rows, cols) = st.linear_logical_shape(p)?;
+                if cols != in_features {
+                    bail!("Grouped sibling {p} has {cols} inputs, expected {in_features}");
+                }
+                total_out += rows;
             }
-            let k_half = in_features / 2;
+            let row_bytes = in_features * bits / 8;
             let n_groups = in_features / group_size;
-            let w_q4_off = builder.push_joined(total_out * k_half, &sibling_bytes("weight")?);
+            let w_q4_off = builder.push_joined(total_out * row_bytes, &sibling_bytes("weight")?);
             let s_rel_e4m3_off =
                 builder.push_joined(total_out * n_groups, &sibling_bytes("weight_s_rel")?);
             let mut all_s_chan = Vec::with_capacity(total_out);
@@ -3759,25 +3773,20 @@ fn pack_combined_linear_pieces<S: BlobSink>(
                 all_s_chan.extend_from_slice(&st.read_f32_vec(&format!("{p}.weight_s_channel"))?);
             }
             let s_channel_f32_off = builder.push_pod(&all_s_chan);
-            let cb_key = format!("{}.weight_codebook", prefixes[0]);
-            let cb_vec = if st.contains(&cb_key) {
-                st.read_f32_vec(&cb_key)?
-            } else {
-                DEFAULT_W4A8_CODEBOOK16.to_vec()
-            };
-            let codebook16_f32_off = builder.push_pod(&cb_vec);
+            let codebook_f32_off = pack_grouped_codebook(st, prefixes[0], bits, builder)?;
             let (bias_f32_off, bias_out_off) = pack_opt_biases(total_out, builder)?;
             let svd = pack_combined_svd_residuals(st, prefixes, in_features, total_out, compute_dtype, builder)?;
             Ok(LinearSpec {
                 out_features: total_out,
                 in_features,
                 encoding: LinearEncoding::W4A8ConvRot {
+                    bits,
                     group_size,
                     convrot_groupsize,
                     w_q4_off,
                     s_rel_e4m3_off,
                     s_channel_f32_off,
-                    codebook16_f32_off,
+                    codebook_f32_off,
                     bias_f32_off,
                     bias_out_off,
                     svd,

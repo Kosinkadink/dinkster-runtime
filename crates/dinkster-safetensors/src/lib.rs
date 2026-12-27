@@ -932,6 +932,44 @@ impl SafetensorsFile {
             .collect())
     }
 
+    fn grouped_int8_spec(&self, prefix: &str, group_size: usize, convrot_groupsize: usize, declared: Option<usize>) -> Result<QuantSpec> {
+        let weight = self.meta(&format!("{prefix}.weight"))?;
+        let scales = self.meta(&format!("{prefix}.weight_s_rel"))?;
+        let ([n, row], [rows, groups]) = (weight.shape.as_slice(), scales.shape.as_slice()) else {
+            bail!("Expected matrix weight and relative scales at {prefix}");
+        };
+        let k = groups.checked_mul(group_size).context("Grouped input width overflow")?;
+        let row_bits = row.checked_mul(8).context("Packed row width overflow")?;
+        if *n == 0 || n != rows || k == 0 || row_bits % k != 0 {
+            bail!("Invalid grouped weight or scale dimensions at {prefix}");
+        }
+        let bits = row_bits / k;
+        if !(3..=6).contains(&bits) || declared.is_some_and(|width| width != bits) {
+            bail!("Packed row does not match grouped format at {prefix}: {bits} bits");
+        }
+        if bits != 4 {
+            let channel = self.meta(&format!("{prefix}.weight_s_channel"))?;
+            let alignment = if bits == 6 { 32 } else { 64 };
+            if k % alignment != 0 || group_size % 16 != 0 || !convrot_groupsize.is_power_of_two()
+                || k % convrot_groupsize != 0 || weight.dtype != DType::I8
+                || scales.dtype != DType::F8E4M3 || channel.shape != [*n]
+                || !matches!(channel.dtype, DType::F32 | DType::BF16 | DType::F16)
+            {
+                bail!("Invalid W{bits}A8 planes, rotation or scales at {prefix}");
+            }
+            let cb = format!("{prefix}.weight_codebook");
+            if bits == 3 {
+                let table = self.meta(&cb)?;
+                if table.shape != [8] || !matches!(table.dtype, DType::F32 | DType::BF16 | DType::F16) {
+                    bail!("Expected eight W3A8 codebook levels at {prefix}");
+                }
+            } else if self.contains(&cb) {
+                bail!("Uniform W{bits}A8 cannot use a codebook at {prefix}");
+            }
+        }
+        Ok(QuantSpec::AsymW4A8Int8 { group_size, convrot_groupsize, bits })
+    }
+
     pub fn module_quant_spec(&self, prefix: &str) -> Result<QuantSpec> {
         let w_key = format!("{prefix}.weight");
         if let Some(&gt) = self.ggml_types.get(&w_key) {
@@ -981,19 +1019,14 @@ impl SafetensorsFile {
                     full_precision_mm: cfg.full_precision_matrix_mult,
                 }),
                 "asym_w4a8_int8" | "w4a8_int8" | "w6a8_int8" | "w5a8_int8" | "w3a8_int8" => {
-                    let w_meta = self.meta(&w_key)?;
-                    let s_rel_meta = self.meta(&format!("{prefix}.weight_s_rel"))?;
-                    let k = s_rel_meta.shape[1] * cfg.group_size;
-                    let bits = if k > 0 { (w_meta.shape[1] * 8) / k } else { 4 };
-                    Ok(QuantSpec::AsymW4A8Int8 {
-                        group_size: cfg.group_size,
-                        convrot_groupsize: if cfg.convrot || cfg.convrot_groupsize > 0 {
-                            cfg.convrot_groupsize.max(256)
-                        } else {
-                            256
-                        },
-                        bits,
-                    })
+                    let bits = match cfg.format.as_str() {
+                        "w6a8_int8" => 6,
+                        "w5a8_int8" => 5,
+                        "w3a8_int8" => 3,
+                        _ => 4,
+                    };
+                    let rotation = if bits == 4 { cfg.convrot_groupsize.max(256) } else { cfg.convrot_groupsize };
+                    self.grouped_int8_spec(prefix, cfg.group_size, rotation, Some(bits))
                 }
                 other => bail!("Unsupported comfy_quant format '{other}' at {prefix}"),
             };
@@ -1007,14 +1040,7 @@ impl SafetensorsFile {
             });
         }
         if self.contains(&format!("{prefix}.weight_s_rel")) && self.contains(&format!("{prefix}.weight_s_channel")) {
-            let s_rel_meta = self.meta(&format!("{prefix}.weight_s_rel"))?;
-            let k = s_rel_meta.shape[1] * 16;
-            let bits = if k > 0 { (w_meta.shape[1] * 8) / k } else { 4 };
-            return Ok(QuantSpec::AsymW4A8Int8 {
-                group_size: 16,
-                convrot_groupsize: 256,
-                bits,
-            });
+            return self.grouped_int8_spec(prefix, 16, 256, None);
         }
         if w_meta.dtype == DType::F8E4M3 {
             if let Ok(ws_meta) = self.meta(&format!("{prefix}.weight_scale")) {

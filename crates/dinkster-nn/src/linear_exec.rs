@@ -3791,12 +3791,13 @@ pub unsafe fn exec_linear(
             )
         }
         LinearEncoding::W4A8ConvRot {
+            bits,
             group_size,
             convrot_groupsize,
             w_q4_off,
             s_rel_e4m3_off,
             s_channel_f32_off,
-            codebook16_f32_off,
+            codebook_f32_off,
             bias_f32_off,
             bias_out_off,
             svd,
@@ -3896,7 +3897,7 @@ pub unsafe fn exec_linear(
             let w_q4_ptr = base_u8.add(*w_q4_off);
             let s_rel_ptr = base_u8.add(*s_rel_e4m3_off);
             let s_chan_ptr = base_u8.add(*s_channel_f32_off) as *const f32;
-            let cb_ptr = base_u8.add(*codebook16_f32_off) as *const f32;
+            let cb_ptr = codebook_f32_off.map_or(std::ptr::null(), |off| base_u8.add(off).cast::<f32>());
             let b_f32_ptr = bias_f32_off
                 .map(|o| base_u8.add(o) as *const f32)
                 .unwrap_or(std::ptr::null());
@@ -3904,8 +3905,23 @@ pub unsafe fn exec_linear(
                 .map(|o| base_u8.add(o) as *const c_void)
                 .unwrap_or(std::ptr::null());
 
-            // Fast path 1 (M <= 128 or large N*K): on-the-fly W4 -> smem INT8 + m16n8k32.s32.s8.s8.s32 Tensor Core MMA!
-            if (m <= 128 || n * k > (24 << 20)) && *group_size == 16 && (k & 31) == 0 {
+            // Multi-plane rows must never reach the nibble unpacker or its full-matrix scratch.
+            if *bits != 4 || ((m <= 128 || n * k > (24 << 20)) && *group_size == 16 && (k & 31) == 0) {
+                let run_mma = |residual, gate, segments, dst, mode| -> Result<bool> {
+                    if *bits == 4 {
+                        return Ok(dk_w4a8_mma_gemm(
+                            scratch.q_act_i8, scratch.row_scales, w_q4_ptr, s_rel_ptr, s_chan_ptr,
+                            cb_ptr, b_f32_ptr, residual, gate, segments, dst, act_dtype.gemm_code(),
+                            m as i64, n as i64, k as i64, *group_size as i32, mode, stream,
+                        ));
+                    }
+                    dinkster_kernels::dk_grouped_int8_mma(
+                        scratch.q_act_i8, scratch.row_scales, w_q4_ptr, s_rel_ptr, s_chan_ptr,
+                        cb_ptr, b_f32_ptr, residual, gate, segments, dst, act_dtype.gemm_code(),
+                        m as i64, n as i64, k as i64, *group_size as i32, *bits as i32, mode, stream,
+                    )?;
+                    Ok(true)
+                };
                 if let Some(sv) = svd {
                     let (epi_dst, beta, post) = gemm_target(
                         epilogue,
@@ -3915,30 +3931,17 @@ pub unsafe fn exec_linear(
                         m * n * act_dtype.byte_size(),
                         stream,
                     )?;
-                    if dk_w4a8_mma_gemm(
-                        scratch.q_act_i8,
-                        scratch.row_scales,
-                        w_q4_ptr,
-                        s_rel_ptr,
-                        s_chan_ptr,
-                        cb_ptr,
-                        b_f32_ptr,
-                        std::ptr::null(),
+                    if run_mma(
+                        if beta != 0.0 { epi_dst.cast_const() } else { std::ptr::null() },
                         std::ptr::null(),
                         std::ptr::null(),
                         epi_dst,
-                        act_dtype.gemm_code(),
-                        m as i64,
-                        n as i64,
-                        k as i64,
-                        *group_size as i32,
                         if beta != 0.0 {
                             EpilogueMode::AddBeforeRound as i32
                         } else {
                             EpilogueMode::None as i32
                         },
-                        stream,
-                    ) {
+                    )? {
                         accumulate_svd_residual_gemm(
                             backend,
                             sv,
@@ -3964,26 +3967,13 @@ pub unsafe fn exec_linear(
                             stream,
                         );
                     }
-                } else if dk_w4a8_mma_gemm(
-                    scratch.q_act_i8,
-                    scratch.row_scales,
-                    w_q4_ptr,
-                    s_rel_ptr,
-                    s_chan_ptr,
-                    cb_ptr,
-                    b_f32_ptr,
+                } else if run_mma(
                     residual_in_out as *const c_void,
                     gate_or_scale,
                     seg_ids,
                     out,
-                    act_dtype.gemm_code(),
-                    m as i64,
-                    n as i64,
-                    k as i64,
-                    *group_size as i32,
                     epilogue as i32,
-                    stream,
-                ) {
+                )? {
                     return Ok(());
                 }
             }
@@ -4381,12 +4371,13 @@ pub unsafe fn exec_linear_gemv_m1(
             )
         }
         LinearEncoding::W4A8ConvRot {
+            bits: 4,
             group_size,
             convrot_groupsize,
             w_q4_off,
             s_rel_e4m3_off,
             s_channel_f32_off,
-            codebook16_f32_off,
+            codebook_f32_off: Some(codebook_f32_off),
             bias_out_off,
             svd,
             ..
@@ -4421,7 +4412,7 @@ pub unsafe fn exec_linear_gemv_m1(
                 base_u8.add(*w_q4_off),
                 base_u8.add(*s_rel_e4m3_off),
                 base_u8.add(*s_channel_f32_off) as *const f32,
-                base_u8.add(*codebook16_f32_off) as *const f32,
+                base_u8.add(*codebook_f32_off) as *const f32,
                 b_ptr,
                 residual_bf16 as *const c_void,
                 out_bf16,
