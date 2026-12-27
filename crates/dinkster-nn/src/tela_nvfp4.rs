@@ -147,6 +147,7 @@ pub(super) fn pack(
 #[test]
 fn tela_weight_and_correction_use_the_same_input_coordinates() -> Result<()> {
     use crate::{pack_combined_linears_col_sharded, pack_linear_row_sharded, BlobBuilder};
+    use dinkster_hal::ComputeBackend;
     use dinkster_safetensors::{write_raw_safetensors, RawSafetensorEntry};
 
     let path = std::env::temp_dir().join(format!("tela-nvfp4-{}.safetensors", std::process::id()));
@@ -210,6 +211,67 @@ fn tela_weight_and_correction_use_the_same_input_coordinates() -> Result<()> {
         ],
     )?;
     let st = SafetensorsFile::open(&path)?;
+    // A hooked projection receives its activation in the same scratch it smooths.
+    // The adapter contributes 2, the weight 0.75 and the correction 3, not 0.75.
+    let _device = dinkster_hal::device_test_guard();
+    if crate::CudaBackend::device_count() != 0 {
+        let be = crate::CudaBackend::new(2 << 30)?;
+        if be.kind() == dinkster_hal::BackendKind::Cuda {
+            use crate::{exec_linear, EpilogueMode, InputAct, LinearScratch};
+            let mut blob = BlobBuilder::with_capacity(0);
+            let mut spec = pack_linear_row_sharded(&st, "p", 0, 1, DType::BF16, &mut blob)?;
+            let weights = blob.finish_vec();
+            let q = weights.len().next_multiple_of(256);
+            let input = q + 512;
+            let output = input + 512;
+            let temp = output + 512;
+            let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, temp + (32 << 20))?;
+            let stream = be.compute_stream();
+            ws.upload_slice(0, &weights, stream)?;
+            let scratch = LinearScratch {
+                q_act_i8: ws.ptr_offset(q).cast(),
+                row_scales: ws.ptr_offset(q + 256).cast(),
+                c_i32: ws.ptr_offset(temp).cast(),
+                act_buf: ws.ptr_offset(input),
+            };
+            let out = ws.ptr_offset(output);
+            let mut x = [bf16::ZERO; 256];
+            x[82] = bf16::ONE;
+            for fallback in [true, false] {
+                if let LinearEncoding::NvFp4 {
+                    full_precision_mm, ..
+                } = &mut spec.encoding
+                {
+                    *full_precision_mm = fallback;
+                }
+                ws.upload_slice(input, &x, stream)?;
+                ws.upload_slice(output, &[bf16::from_f32(2.); 256], stream)?;
+                unsafe {
+                    exec_linear(
+                        &be,
+                        &spec,
+                        ws.ptr_offset(0),
+                        scratch.act_buf,
+                        2,
+                        DType::BF16,
+                        InputAct::None,
+                        std::ptr::null(),
+                        0.,
+                        EpilogueMode::AddBeforeRound,
+                        out,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        out,
+                        &scratch,
+                    )?;
+                }
+                be.sync_compute()?;
+                let y = ws.download_vec::<bf16>(output, 256)?;
+                assert_eq!(y[97].to_f32(), 5.75);
+                assert_eq!(y[225].to_f32(), 2.);
+            }
+        }
+    }
     for (world, rank, column) in [(1, 0, false), (2, 1, false), (2, 1, true)] {
         let mut b = BlobBuilder::with_capacity(0);
         let spec = if column {
