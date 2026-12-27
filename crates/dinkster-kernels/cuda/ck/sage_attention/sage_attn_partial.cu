@@ -64,16 +64,12 @@ cudaError_t launch_partial(int8_t *q, int8_t *k, int8_t *v, nv_bfloat16 *o,
       QuantGranularity::kPerThread, QuantGranularity::kPerThread, float, false,
       nv_bfloat16, ComputeUnit::kCudaCore, MaskMode::kNone, true, true, false,
       false, false, uint32_t>;
+  // Set at every launch. Ranks launch from threads of their own at the same time, so
+  // nothing is remembered between launches.
   if (smem > 49152) {
-    static int granted[16] = {0};
-    int device = 0;
-    cudaGetDevice(&device);
-    if (smem > granted[device & 15]) {
-      const cudaError_t error = cudaFuncSetAttribute(
-          kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-      if (error != cudaSuccess) return error;
-      granted[device & 15] = smem;
-    }
+    const cudaError_t error = cudaFuncSetAttribute(
+        kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    if (error != cudaSuccess) return error;
   }
   const dim3 grid(div_ceil(qo_len, CTA_Q), num_qo_heads, batch_size);
   const dim3 block(32, (CTA_Q / WARP_Q) * (CTA_K / WARP_K));
