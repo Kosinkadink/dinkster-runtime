@@ -9,6 +9,7 @@
 use dinkster_ffi::managed::*;
 use dinkster_ffi::*;
 use dinkster_hal::{ComputeBackend, HostRamPool};
+use dinkster_models::host_demand::WeightSpec;
 use std::ffi::{c_char, CStr, CString};
 
 /// A backend's budget with room for a device's own context, and the smaller budget a
@@ -63,6 +64,7 @@ unsafe fn managed_loads(
         "qwen_image_text_encoder",
         !dk_managed_qwen_image_text_encoder_create(grant, backend, path).is_null(),
     );
+    note("llm_engine", !dk_managed_llm_engine_create(grant, backend, path, 0, 0, 0.0).is_null());
     loads
 }
 
@@ -317,8 +319,6 @@ unsafe fn calls_on_engines_loaded_without_a_grant() -> Vec<(&'static str, String
     call!(dk_ltx2_forward_velocity(null_mut(), null(), null(), 0, null(), null(), 0, 0, 0, 0, 0.0, 0.0, 0.0, null(), null_mut(), null_mut()));
     call!(dk_ltx2_forward_velocity_device(null_mut(), null(), null(), 0, null(), null(), 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, null(), null_mut(), null_mut(), 0, null_mut()));
     call!(dk_ltx2_forward_velocity_device_lanes(null_mut(), 0, null(), null(), 0, null(), null(), 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, null(), null(), null(), 0, null_mut()));
-    call!(dk_llm_generate(null_mut(), null(), 0, 0, 0, 0.0, 0, 0.0, 0, null_mut(), null_mut()));
-    call!(dk_llm_generate_with_penalties(null_mut(), null(), 0, 0, 0, 0.0, 0, 0.0, 0, null_mut(), null_mut(), 0.0, 0.0, 0.0));
     call!(dk_unet_forward_device(null_mut(), null(), 0, null(), 0, null(), 0, 0, 0, null(), null_mut(), 0, 0, 0, 0, null_mut()));
     call!(dk_flux_forward_device(null_mut(), null(), 0, null(), 0, null(), 0, null(), null(), 0, null_mut(), 0, 0, 0, 0, null_mut()));
     call!(dk_wan_forward_device(null_mut(), null(), 0, null(), 0, null(), 0, 0, 0, null(), 0, null_mut(), 0, 0, 0, 0, 0, null_mut()));
@@ -848,6 +848,247 @@ fn a_managed_pipeline_runs_its_stages_on_the_devices_of_its_grant() {
         dk_managed_grant_close(grant);
         dk_qwen3vl_encoder_destroy(whole.0);
         dk_qwen3vl_encoder_destroy(pipeline.0);
+        for backend in backends {
+            dk_backend_destroy(backend.cast_mut());
+        }
+    }
+    support::remove(&path);
+}
+
+/// A language model that generates, loaded through the exports a worker calls.
+#[derive(Clone, Copy)]
+struct Generator(*mut DkLlmEngineHandle);
+
+const PROMPT: [i32; 6] = [3, 17, 40, 8, 25, 1];
+
+impl Generator {
+    /// Loads `checkpoint` on `backends` by `method` under `grant`, or says why not.
+    unsafe fn load(
+        grant: u64,
+        backends: &[*const DkBackendHandle],
+        method: &str,
+        checkpoint: &CString,
+    ) -> Result<Self, String> {
+        let method = CString::new(method).unwrap();
+        let handle = dk_managed_llm_engine_create_on_backends(
+            grant,
+            backends.as_ptr(),
+            backends.len(),
+            method.as_ptr(),
+            checkpoint.as_ptr(),
+            0,
+            0,
+            0.0,
+        );
+        if handle.is_null() { Err(last_error()) } else { Ok(Self(handle)) }
+    }
+
+    /// The tokens that follow `PROMPT`: twelve sampled with one seed, or the four most
+    /// likely. A generation that fails has to leave the tokens as they were.
+    unsafe fn generate(self, sampled: bool) -> Result<Vec<i32>, String> {
+        let mut tokens = vec![i32::MIN; if sampled { 12 } else { 4 }];
+        let status = dk_llm_generate_with_penalties(
+            self.0,
+            PROMPT.as_ptr(),
+            PROMPT.len(),
+            tokens.len(),
+            sampled as i32,
+            20.0,
+            0,
+            1.0,
+            7,
+            tokens.as_mut_ptr(),
+            std::ptr::null_mut(),
+            0.0,
+            1.0,
+            0.0,
+        );
+        if status == 0 {
+            Ok(tokens)
+        } else {
+            assert!(tokens.iter().all(|&token| token == i32::MIN), "a refused generation wrote tokens");
+            Err(last_error())
+        }
+    }
+
+    /// `generate` as the call that holds `grant` makes it: it binds its grant first.
+    unsafe fn generate_under(self, grant: u64, sampled: bool) -> Result<Vec<i32>, String> {
+        if dk_managed_llm_engine_bind(grant, self.0) != 0 {
+            return Err(last_error());
+        }
+        self.generate(sampled)
+    }
+
+    /// What the model says it runs as, and the device bytes of each of its parts.
+    unsafe fn layout(self) -> (serde_json::Value, Vec<usize>) {
+        let dispatch = CStr::from_ptr(dk_llm_engine_dispatch(self.0)).to_str().unwrap();
+        let mut parts = [usize::MAX; 8];
+        let count = dk_llm_engine_mapped_bytes_by_device(&*self.0, parts.as_mut_ptr(), parts.len());
+        (serde_json::from_str(dispatch).unwrap(), parts[..count].to_vec())
+    }
+
+    /// Host bytes of the model's weights, as an admission reads them of its owners.
+    unsafe fn host_weights(self) -> usize {
+        let owners = dk_llm_engine_weight_owners(&*self.0);
+        let mut bytes = 0;
+        dk_host_weight_bytes_by_group(&owners.cast_const(), 1, &mut bytes);
+        dk_weight_owners_destroy(owners);
+        bytes
+    }
+}
+
+/// A language model loads under a grant that declared it to generate, as the layout the
+/// grant declared, and then generates only for a call that bound a live grant with the
+/// same declaration: what the model generates when it is loaded without a grant. That
+/// model goes on as before between managed calls, starts nothing while one is open and
+/// is bound to none.
+#[test]
+fn a_language_model_generates_only_under_the_grant_bound_for_the_call() {
+    let _device = dinkster_hal::device_test_guard();
+    let (path, checkpoint) = tiny_text_encoder("generation");
+    let declared = |ranks: &str| format!(r#"[{{"kind": "qwen3_llm.generation", "path": {path:?}{ranks}}}]"#);
+    unsafe {
+        let backend = dk_backend_create(BUDGET) as *const DkBackendHandle;
+        let device = &(*backend).backend;
+        let own = dk_backend_create(BUDGET);
+        // What the two backends hold of the device themselves.
+        let unloaded = device.pool().stats().held_bytes();
+        let direct = Generator(dk_llm_engine_create(own, checkpoint.as_ptr(), 0, 0, 0.0));
+        assert!(!direct.0.is_null(), "{}", last_error());
+        let want = direct.generate(true).unwrap();
+        assert!(want.iter().any(|&token| token != want[0]) && want.iter().all(|token| (0..48).contains(token)));
+
+        let before = device.pool().stats().held_bytes();
+        let refused = |grant, backends: &[*const DkBackendHandle], method| {
+            let said = Generator::load(grant, backends, method, &checkpoint).err().unwrap();
+            assert_eq!(device.pool().stats().held_bytes(), before, "{said}");
+            said
+        };
+        // The same file declared to encode text is not declared to generate.
+        let encodes = open_on(&format!(r#"[{{"kind": "qwen3_vl.text", "path": {path:?}}}]"#), backend);
+        let said = refused(encodes, &[backend], "single");
+        assert!(said.ends_with("as a Qwen3 language model"), "{said}");
+        let ranks = open_on(&declared(r#", "tp_ranks": 2"#), backend);
+        let said = refused(ranks, &[backend], "single");
+        assert!(said.contains("for 2 tensor parallel ranks and loads it whole or as a pipeline"), "{said}");
+        let whole = open_on(&declared(""), backend);
+        let said = refused(whole, &[backend, backend], "tp");
+        assert!(said.contains("keeps each layer once and loads it as 2 tensor parallel ranks"), "{said}");
+        let said = refused(whole, &[backend, backend], "pp");
+        assert!(said.contains("A pipeline language model puts each of its parts on a device"), "{said}");
+
+        let model = Generator::load(whole, &[backend], "single", &checkpoint).unwrap();
+        // The load bound nothing, and a generation takes the binding it runs under.
+        let unbound = model.generate(true).unwrap_err();
+        assert!(unbound.contains("no grant was bound to it for a call on this thread"), "{unbound}");
+        assert_eq!(model.generate_under(whole, true).unwrap(), want);
+        let unbound = model.generate(true).unwrap_err();
+        assert!(unbound.contains("no grant was bound to it for a call on this thread"), "{unbound}");
+        // A call that declared ranks did not declare this layout.
+        let other = model.generate_under(ranks, true).unwrap_err();
+        assert!(other.contains("did not declare"), "{other}");
+
+        let (dispatch, parts) = model.layout();
+        assert_eq!(dispatch["method"], "single");
+        assert_eq!(dispatch["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(dispatch["parts"][0]["layers"], serde_json::json!([0, 4]));
+        assert!(parts.len() == 1 && parts[0] > 0, "{parts:?}");
+        // Where the device computes in host memory the weights hold what a call that
+        // declares them is counted: four layers and the embedding, each in a host
+        // mapping of its own.
+        if device.computes_in_host_memory() {
+            let generation = WeightSpec::Qwen3LlmGeneration { path: path.clone(), tp_ranks: None };
+            assert_eq!(model.host_weights(), generation.demand(None).unwrap().streamed);
+            assert_eq!(dk_llm_engine_resident_ram_bytes(model.0), model.host_weights() + parts[0]);
+        }
+
+        // The model loaded without a grant starts nothing while a managed call is open,
+        // and no grant is bound to it.
+        let said = direct.generate(true).unwrap_err();
+        assert!(said.contains(CALL_WHILE_A_MANAGED_CALL_IS_OPEN), "{said}");
+        assert_ne!(dk_managed_llm_engine_bind(whole, direct.0), 0);
+        assert!(last_error().contains("loaded without a grant"), "{}", last_error());
+
+        // The model leaves its device under no grant, and the next call brings it back.
+        let mut freed = 0;
+        assert_eq!(dk_llm_engine_park_to_host(model.0, &mut freed), 0, "{}", last_error());
+        assert_eq!((freed, model.layout().1), (parts[0], vec![0]));
+        assert_eq!(model.generate_under(whole, true).unwrap(), want);
+        assert!(model.layout().1[0] > 0);
+
+        // The export for one device loads the same model.
+        let single = Generator(dk_managed_llm_engine_create(whole, backend, checkpoint.as_ptr(), 0, 0, 0.0));
+        assert!(!single.0.is_null(), "{}", last_error());
+        assert_eq!(single.generate_under(whole, true).unwrap(), want);
+
+        for grant in [whole, ranks, encodes] {
+            dk_managed_grant_close(grant);
+        }
+        let closed = model.generate_under(whole, true).unwrap_err();
+        assert!(closed.contains("is not live"), "{closed}");
+        // A later call that declared the model runs it, and between calls the model
+        // loaded without a grant generates as it did.
+        let later = open_on(&declared(""), backend);
+        assert_eq!(model.generate_under(later, true).unwrap(), want);
+        dk_managed_grant_close(later);
+        assert_eq!(direct.generate(true).unwrap(), want);
+
+        for loaded in [model, single, direct] {
+            dk_llm_engine_destroy(loaded.0);
+        }
+        assert_eq!(device.pool().stats().held_bytes(), unloaded);
+        dk_backend_destroy(own);
+        dk_backend_destroy(backend.cast_mut());
+    }
+    support::remove(&path);
+}
+
+/// A pipeline under a grant generates with its stages on the two devices the grant was
+/// given, each holding its layers on its own device, and picks the tokens the whole
+/// model picks: on devices of one kind also the tokens it samples. The machine needs two
+/// devices: a second CUDA device, or a CUDA device beside the host.
+#[test]
+fn a_managed_pipeline_generates_on_the_devices_of_its_grant() {
+    use dinkster_hal::{BackendKind, CudaBackend};
+    let _device = dinkster_hal::device_test_guard();
+    let first = CudaBackend::new(BUDGET).unwrap();
+    if first.kind() != BackendKind::Cuda {
+        return;
+    }
+    let second = match CudaBackend::device_count() {
+        1 => CudaBackend::open_kind(BackendKind::Cpu, 0, BUDGET).unwrap(),
+        _ => CudaBackend::new_on_device(1, BUDGET).unwrap(),
+    };
+    let alike = second.kind() == BackendKind::Cuda;
+    let (path, checkpoint) = tiny_text_encoder("generation-pipeline");
+    let declared = format!(r#"[{{"kind": "qwen3_llm.generation", "path": {path:?}}}]"#);
+    unsafe {
+        let handle = |backend| Box::into_raw(Box::new(DkBackendHandle { backend })) as *const DkBackendHandle;
+        let backends = [handle(first), handle(second)];
+        let grant = open_on_all(&declared, &backends);
+        let whole = Generator::load(grant, &backends[..1], "single", &checkpoint).unwrap();
+        let pipeline = Generator::load(grant, &backends, "pp", &checkpoint).unwrap();
+        assert_eq!(pipeline.generate_under(grant, false).unwrap(), whole.generate_under(grant, false).unwrap());
+        if alike {
+            assert_eq!(pipeline.generate_under(grant, true).unwrap(), whole.generate_under(grant, true).unwrap());
+        }
+        let (dispatch, parts) = pipeline.layout();
+        assert_eq!(dispatch["method"], "pp");
+        assert_eq!(dispatch["handoff"], if alike { dispatch["handoff"].clone() } else { "host".into() });
+        let stages = dispatch["parts"].as_array().unwrap();
+        assert_eq!(stages[0]["layers"], serde_json::json!([0, 2]));
+        assert_eq!(stages[1]["layers"], serde_json::json!([2, 4]));
+        assert_eq!(stages[1]["backend"], if alike { "cuda" } else { "cpu" });
+        assert!(parts.len() == 2 && parts.iter().all(|&bytes| bytes > 0), "{parts:?}");
+
+        // A call that was given one of the two devices does not run the pipeline.
+        let narrow = open_on(&declared, backends[0]);
+        let outside = pipeline.generate_under(narrow, false).unwrap_err();
+        assert!(outside.contains("was not assigned to this call"), "{outside}");
+        dk_managed_grant_close(narrow);
+        dk_managed_grant_close(grant);
+        dk_llm_engine_destroy(whole.0);
+        dk_llm_engine_destroy(pipeline.0);
         for backend in backends {
             dk_backend_destroy(backend.cast_mut());
         }
