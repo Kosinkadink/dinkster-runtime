@@ -142,6 +142,7 @@ unsafe fn sample(
         cancelled,
         || -> Result<()> {
             let h = handle.as_mut().context("Null diffusion handle")?;
+            let _attention = h.attention_scope();
             let granted = granted?;
             let name = cstr_to_str(sampler)?;
             let sampled = SampledLatent::Image { height, width };

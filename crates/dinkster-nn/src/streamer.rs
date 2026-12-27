@@ -186,7 +186,9 @@ impl ResidentStorage {
 /// what the graphs are worth.
 fn block_graphs_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("DK_BLOCK_GRAPHS").as_deref() != Ok("0"))
+    // Replaying a captured block bypasses per-call eligibility and dispatch reporting.
+    crate::current_attention_step_context().schedule.is_none()
+        && *ENABLED.get_or_init(|| std::env::var("DK_BLOCK_GRAPHS").as_deref() != Ok("0"))
 }
 
 /// Ends the arena's pass when the run that started it returns.

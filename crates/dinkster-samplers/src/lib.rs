@@ -1762,11 +1762,13 @@ impl<'a> CFGGuider<'a> {
 
         for step_idx in 0..steps {
             self.check_cancel()?;
-            let _attn_step_guard = dinkster_nn::AttentionStepGuard::with_options(
+            let mut attention = dinkster_nn::AttentionStepContext::with_options(
                 self.resolved_attention_options(),
                 step_idx + step_idx_offset,
                 steps + step_idx_offset,
             );
+            attention.schedule = dinkster_nn::current_attention_step_context().schedule;
+            let _attn_step_guard = attention.install();
             let ts0 = Instant::now();
             let sigma = sigmas[step_idx];
             let sigma_next = sigmas[step_idx + 1];
