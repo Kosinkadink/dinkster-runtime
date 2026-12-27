@@ -2299,7 +2299,7 @@ impl GpuLoraMerger {
     }
 
     /// Merges `W_f32 = dequant_convrot(W_i8, w_scale) + lora.scale * (B_bf16 @ A_bf16)` on Tensor Cores
-    /// and writes the quantized INT8 output directly into `dst_q` inside `BlobBuilder` (zero temp Vec).
+    /// and writes INT8 output directly into `dst_q`. An empty destination requests only scales.
     #[allow(clippy::too_many_arguments)]
     pub fn merge_int8_convrot(
         &self,
@@ -2429,8 +2429,10 @@ impl GpuLoraMerger {
         let p_sc_out = align(q_len);
         {
             let ps = pinned.as_mut_slice();
-            self.scratch
-                .copy_to_host_async(off_qi8, &mut ps[0..q_len], stream)?;
+            if !dst_q.is_empty() {
+                self.scratch
+                    .copy_to_host_async(off_qi8, &mut ps[0..q_len], stream)?;
+            }
             self.scratch.copy_to_host_async(
                 off_sc_out,
                 &mut ps[p_sc_out..p_sc_out + out_sc_bytes],
@@ -2442,7 +2444,9 @@ impl GpuLoraMerger {
         let mut out_sc = vec![0.0f32; n];
         {
             let ps = pinned.as_slice();
-            copy_bytes_under_lock(dst_q, &ps[0..q_len]);
+            if !dst_q.is_empty() {
+                copy_bytes_under_lock(dst_q, &ps[0..q_len]);
+            }
             bytemuck::cast_slice_mut::<f32, u8>(&mut out_sc)
                 .copy_from_slice(&ps[p_sc_out..p_sc_out + out_sc_bytes]);
         }
@@ -3002,30 +3006,40 @@ fn pack_linear_pieces(
         QuantSpec::Int8Tensorwise { convrot_groupsize } => {
             let raw_q = st.bytes(&format!("{prefix}.weight"))?;
             let raw_sc = read_fp8_weight_scale_vec(st, prefix)?;
-            let (w_off, scales) = if let (Some(pair), Some((_, merger))) = (&lora_pair, lora) {
-                let (off, dst_q) = builder.alloc_aligned_slice(out_features * in_features);
-                let msc = merger.merge_int8_convrot(
-                    prefix,
-                    raw_q,
-                    &raw_sc,
-                    out_features,
-                    in_features,
-                    convrot_groupsize,
-                    pair,
-                    dst_q,
-                )?;
-                (off, msc)
+            let (w_off, scale_off) = if let (Some(pair), Some((_, merger))) = (&lora_pair, lora) {
+                // The merge produces both tensors. A layout probe reserves both without
+                // running the GPU or copying its output into an empty destination.
+                let merge = |dst: &mut [u8]| {
+                    merger.merge_int8_convrot(
+                        prefix, raw_q, &raw_sc, out_features, in_features, convrot_groupsize, pair, dst,
+                    )
+                };
+                let len = out_features * in_features;
+                let mut scales = None;
+                let off = builder.push_filled(len, |dst| {
+                    scales = Some(merge(dst)?);
+                    Ok(())
+                })?;
+                let scale_off = builder.push_filled(out_features * 4, |dst| {
+                    let scales = match scales {
+                        Some(scales) => scales,
+                        // A partial write can request just the scales.
+                        None => merge(&mut [])?,
+                    };
+                    dst.copy_from_slice(bytemuck::cast_slice(&scales));
+                    Ok(())
+                })?;
+                (off, scale_off)
             } else {
                 // Push directly from zero-copy mmap slice without allocating an intermediate Vec<u8>.
                 let off = builder.push_aligned(raw_q);
-                (off, raw_sc)
+                let scale_off = if raw_sc.len() == 1 {
+                    builder.push_pod(&vec![raw_sc[0]; out_features])
+                } else {
+                    builder.push_pod(&raw_sc)
+                };
+                (off, scale_off)
             };
-            let full_scales: std::borrow::Cow<'_, [f32]> = if scales.len() == 1 {
-                std::borrow::Cow::Owned(vec![scales[0]; out_features])
-            } else {
-                std::borrow::Cow::Borrowed(&scales)
-            };
-            let scale_off = builder.push_pod(&full_scales);
             let (bias_f32_off, bias_out_off) = if has_bias {
                 let b = st.read_f32_vec(&bias_key)?;
                 let bf32 = builder.push_pod(&b);

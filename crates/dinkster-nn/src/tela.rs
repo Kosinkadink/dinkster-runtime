@@ -58,33 +58,34 @@ pub(super) fn pack(
     let smooth = &bytes("smooth_scale")?[cols.start * 2..cols.end * 2];
     let smooth_off = Some(builder.push_aligned(smooth));
     let up = bytes("lora_up")?;
-    let (extra, up_bf16_off) = if let Some((pair, strength)) = adapter {
+    let up_bf16_off = if let Some((pair, _)) = adapter {
         if pair.in_features != k || pair.out_features != n {
             bail!("Incompatible Tela adapter at {prefix}");
         }
         // Append the user's branch without smoothing it or requantizing the base.
-        let (a, b) = pair.to_bf16_ab_alpha_folded(false)?;
-        let mut joined = Vec::with_capacity(n * (rank + pair.rank));
-        for (base, extra) in up.chunks_exact(rank * 2).zip(b.chunks_exact(pair.rank)) {
-            joined.extend_from_slice(base);
-            joined.extend_from_slice(bytemuck::cast_slice(extra));
-        }
-        (Some((a, strength)), builder.push_aligned(&joined))
+        let stride = rank + pair.rank;
+        builder.push_filled(n * stride * 2, |dst| {
+            for (base, row) in up.chunks_exact(rank * 2).zip(dst.chunks_exact_mut(stride * 2)) {
+                row[..rank * 2].copy_from_slice(base);
+            }
+            pair.write_bf16_b_strided_into(bytemuck::cast_slice_mut(dst), stride, rank)
+        })?
     } else {
         let pieces: Vec<_> = rows
             .iter()
             .map(|r| &up[r.start * rank * 2..r.end * rank * 2])
             .collect();
-        (None, builder.push_joined(n * rank * 2, &pieces))
+        builder.push_joined(n * rank * 2, &pieces)
     };
-    let rank = rank + adapter.map_or(0, |(pair, _)| pair.rank);
+    let total_rank = rank + adapter.map_or(0, |(pair, _)| pair.rank);
     // Capacity probes and windows outside the correction need no factor reads.
-    let down_bf16_off = builder.push_filled(rank * k * 2, |dst| {
+    let down_bf16_off = builder.push_filled(total_rank * k * 2, |dst| {
         let smooth = bf16_vec_from_le_bytes(smooth);
         if smooth.iter().any(|x| !x.is_finite() || x.to_f32() <= 0.0) {
             bail!("Invalid Tela smoothing factor at {prefix}");
         }
-        let mut down = dst.chunks_exact_mut(2);
+        let (base, extra) = dst.split_at_mut(rank * k * 2);
+        let mut down = base.chunks_exact_mut(2);
         // The correction consumes the original activation. Fold inverse smoothing
         // into the checkpoint down matrix before the BF16 rounding used by Tela.
         for row in bytes("lora_down")?.chunks_exact(width * 2) {
@@ -98,11 +99,11 @@ pub(super) fn pack(
                     .copy_from_slice(&bf16::from_f32(d.to_f32() / s.to_f32()).to_le_bytes());
             }
         }
-        if let Some((a, strength)) = extra {
+        if let Some((pair, strength)) = adapter {
+            let a = bytemuck::cast_slice_mut::<_, bf16>(extra);
+            pair.write_bf16_a_alpha_folded_into(false, a)?;
             for v in a {
-                down.next()
-                    .unwrap()
-                    .copy_from_slice(&bf16::from_f32(v.to_f32() * strength).to_le_bytes());
+                *v = bf16::from_f32(v.to_f32() * strength);
             }
         }
         Ok(())
@@ -132,7 +133,7 @@ pub(super) fn pack(
             scales_off,
             bias_off,
             svd: SvdResidualSpec {
-                rank,
+                rank: total_rank,
                 down_bf16_off,
                 up_bf16_off,
                 smooth_off,

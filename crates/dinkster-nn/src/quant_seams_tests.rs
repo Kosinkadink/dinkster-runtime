@@ -124,6 +124,41 @@ fn run_spec_m(
 }
 
 #[test]
+fn int8_adapter_scales_match_when_packed_separately() {
+    let _device = dinkster_hal::device_test_guard();
+    if CudaBackend::device_count() == 0 {
+        return;
+    }
+    let be = CudaBackend::new(2 << 30).unwrap();
+    let path = std::env::temp_dir().join(format!("dk_i8_adapter_{}.safetensors", std::process::id()));
+    let cfg = br#"{"format":"int8_tensorwise","convrot":true}"#;
+    write_safetensors(&path, &[
+        ("p.weight", "I8", &[64, 256], &[0; 64 * 256]),
+        ("p.weight_scale", "F32", &[1], &1f32.to_le_bytes()),
+        ("p.comfy_quant", "U8", &[cfg.len()], cfg),
+        ("p.lora_A.weight", "BF16", &[8, 256], bytemuck::cast_slice(&[bf16::ONE; 8 * 256])),
+        ("p.lora_B.weight", "BF16", &[64, 8], bytemuck::cast_slice(&[bf16::ONE; 64 * 8])),
+    ]);
+    let st = SafetensorsFile::open(&path).unwrap();
+    let adapter = LoraArchive::open(&path, 0.25).unwrap();
+    let merger = GpuLoraMerger::new(&be, 1 << 20).unwrap();
+    let lora = Some((&adapter, &merger));
+    let mut measure = WindowBlobSink::measure();
+    pack_linear(&st, "p", DType::BF16, lora, &mut measure).unwrap();
+    let mut builder = BlobBuilder::with_capacity(measure.next_offset());
+    pack_linear(&st, "p", DType::BF16, lora, &mut builder).unwrap();
+    let blob = builder.finish_vec();
+    assert_eq!(measure.next_offset(), blob.len());
+    let mut scales = [0; 64 * 4];
+    let mut window = WindowBlobSink::new(&mut scales, 64 * 256);
+    pack_linear(&st, "p", DType::BF16, lora, &mut window).unwrap();
+    assert_eq!(scales, blob[64 * 256..]);
+    assert!(scales.chunks_exact(4).all(|s| f32::from_le_bytes(s.try_into().unwrap()) > 0.));
+    drop((st, adapter));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn tela_signed_groups_and_checkpoint_correction_survive_an_adapter() {
     let _device = dinkster_hal::device_test_guard();
     if CudaBackend::device_count() == 0 {
@@ -170,6 +205,11 @@ fn tela_signed_groups_and_checkpoint_correction_survive_an_adapter() {
         let mut measure = WindowBlobSink::measure();
         pack_linear(&st, "p", DType::BF16, lora, &mut measure).unwrap();
         assert_eq!(measure.next_offset(), blob.len());
+        let mut exact = vec![0; measure.next_offset()];
+        let mut writer = SliceBlobWriter::new(&mut exact);
+        pack_linear(&st, "p", DType::BF16, lora, &mut writer).unwrap();
+        drop(writer);
+        assert_eq!(exact, blob);
         let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
         weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
         assert_eq!(run_spec_m(&be, &spec, &weights, &x, 1, 128), expected);

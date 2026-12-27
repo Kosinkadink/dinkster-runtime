@@ -2998,9 +2998,12 @@ fn pack_block(
     Ok(DitBlockSpec { norm1_off, norm2_off, q_norm_off, k_norm_off, qkv_proj, out_proj, fc1, fc2 })
 }
 
-/// The size of each block as the checkpoint packs it.
-fn block_capacities(st: &SafetensorsFile) -> Result<Vec<usize>> {
-    (0..NUM_LAYERS).map(|i| packed_bytes(|b| pack_block(st, i, None, b))).collect()
+/// A pack-time adapter can change the stored layout. Arena adapters are applied later.
+fn block_capacities(
+    st: &SafetensorsFile,
+    lora: Option<(&LoraArchive, &GpuLoraMerger)>,
+) -> Result<Vec<usize>> {
+    (0..NUM_LAYERS).map(|i| packed_bytes(|b| pack_block(st, i, lora, b))).collect()
 }
 
 enum VelocityBuffers<'a> {
@@ -3042,7 +3045,7 @@ impl MiniMaxH3Model {
     ) -> Result<HostDemand> {
         use crate::host_layout::mapped_blocks;
         let st = SafetensorsFile::open(path)?;
-        let mut caps = block_capacities(&st)?;
+        let mut caps = block_capacities(&st, None)?;
         let streamed = mapped_blocks(&caps);
         let largest = mapped_blocks(&[*caps.iter().max().context("Empty denoiser")?]);
         caps.push(head_capacity(&st)?);
@@ -3183,8 +3186,6 @@ impl MiniMaxH3Model {
         // hand; the capacities given at load are only a first layout.
         let ws = ManagedWorkspace::new(backend);
 
-        let block_caps = block_capacities(st)?;
-
         // A reloadable INT8 model keeps its checkpoint backing. Other formats may need
         // a different packed layout when a LoRA is attached (notably GGUF).
         let arena_lora = lora_ckpt.filter(|_| {
@@ -3206,6 +3207,7 @@ impl MiniMaxH3Model {
             .map(|_| GpuLoraMerger::new(backend, 1024 << 20))
             .transpose()?;
         let lora_opt = lora_archive.as_ref().zip(merger.as_ref());
+        let block_caps = block_capacities(st, lora_opt)?;
         let (specs, mut streamer) = if lora_opt.is_none() {
             BlockStreamer::build_streaming_from_checkpoint(
                 backend,
@@ -3417,7 +3419,7 @@ impl MiniMaxH3Model {
         );
         let ws = ManagedWorkspace::new(backend);
 
-        let block_caps = block_capacities(&st)?;
+        let block_caps = block_capacities(&st, None)?;
 
         let (specs, mut streamer) = BlockStreamer::build_streaming_from_checkpoint_range(
             backend,
