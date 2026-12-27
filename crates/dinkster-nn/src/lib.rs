@@ -2657,6 +2657,40 @@ pub(crate) fn read_fp8_weight_scale_vec(st: &SafetensorsFile, prefix: &str) -> R
     Ok(vec![1.0f32])
 }
 
+/// Whether the checkpoint has a linear layer that rounds its activations to FP8 on one
+/// scale for all the rows of a call: FP8 weights with one weight scale, no stored input
+/// scale and no residual, which `exec_linear` multiplies as FP8 with the largest
+/// activation among the rows as the scale. Called with fewer rows, such a layer rounds
+/// on another grid, so ranks that each hold a share of a sequence do not compute what
+/// one rank computes for all of it. Read from the header alone: a layer an engine
+/// chooses to multiply at full precision counts as well.
+pub fn rounds_activations_by_call(st: &SafetensorsFile) -> Result<bool> {
+    let has = |module: &str, suffixes: [&str; 2]| {
+        suffixes.iter().any(|suffix| st.contains(&format!("{module}.{suffix}")))
+    };
+    for name in st.tensor_names() {
+        let Some(module) = name.strip_suffix(".weight") else { continue };
+        let weight = st.meta(name)?;
+        if weight.dtype != DType::F8E4M3 || weight.shape.len() != 2 {
+            continue;
+        }
+        let multiplied_as_fp8 = matches!(
+            st.module_quant_spec(module)?,
+            QuantSpec::Float8E4M3 { full_precision_mm: false }
+        );
+        let one_weight_scale = ["weight_scale", "scale_weight"]
+            .iter()
+            .filter_map(|suffix| st.meta(&format!("{module}.{suffix}")).ok())
+            .all(|scale| scale.shape.iter().product::<usize>() <= 1);
+        let residual = (has(module, ["svd_down", "proj_down"]) && has(module, ["svd_up", "proj_up"]))
+            || has(module, ["input_scale", "scale_input"]);
+        if multiplied_as_fp8 && one_weight_scale && !residual {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn read_fp8_input_scale_scalar(st: &SafetensorsFile, prefix: &str) -> Result<Option<f32>> {
     for suffix in ["input_scale", "scale_input"] {
         let k = format!("{prefix}.{suffix}");

@@ -206,7 +206,7 @@ impl WeightSpec {
         &self,
         schedule: Option<SampleSchedule>,
     ) -> Result<(HostDemand, Option<SamplingTraits>)> {
-        let mut sequence_heads = None;
+        let (mut sequence_heads, mut rounds_by_share) = (None, false);
         let demand = match self {
             Self::H3Diffusion { path, adapters, controls, windowed } => {
                 let mut demand = MiniMaxH3Model::host_demand(path, adapters, schedule)?;
@@ -267,8 +267,8 @@ impl WeightSpec {
                 HostDemand { total, streamed, largest, transient, ..Default::default() }
             }
             Self::Flux1Diffusion { path } => {
-                let ((total, streamed, largest), heads) = FluxEngine::host_plan(path)?;
-                sequence_heads = Some(heads);
+                let ((total, streamed, largest), heads, by_share) = FluxEngine::host_plan(path)?;
+                (sequence_heads, rounds_by_share) = (Some(heads), by_share);
                 HostDemand {
                     total,
                     streamed,
@@ -277,13 +277,14 @@ impl WeightSpec {
                 }
             }
             Self::QwenImageDiffusion { path } => {
-                let ((total, streamed, largest), heads) = QwenImageEngine::host_plan(path)?;
-                sequence_heads = Some(heads);
+                let ((total, streamed, largest), heads, by_share) =
+                    QwenImageEngine::host_plan(path)?;
+                (sequence_heads, rounds_by_share) = (Some(heads), by_share);
                 HostDemand { total, streamed, largest, ..Default::default() }
             }
             Self::WanDiffusion { path } => {
-                let ((total, streamed, largest), heads) = WanEngine::host_plan(path)?;
-                sequence_heads = heads;
+                let ((total, streamed, largest), heads, by_share) = WanEngine::host_plan(path)?;
+                (sequence_heads, rounds_by_share) = (heads, by_share);
                 HostDemand { total, streamed, largest, ..Default::default() }
             }
             Self::WanVideoDecoder { path, latent } => {
@@ -308,7 +309,8 @@ impl WeightSpec {
             }
             _ => return Ok((demand, None)),
         };
-        Ok((demand, Some(SamplingTraits { family, media, sequence_heads, controlled })))
+        let traits = SamplingTraits { family, media, sequence_heads, rounds_by_share, controlled };
+        Ok((demand, Some(traits)))
     }
 }
 
@@ -318,6 +320,10 @@ pub struct SamplingTraits {
     pub media: FamilyMediaDescriptor,
     /// Attention heads the model's sequence split divides among ranks, if it has one.
     pub sequence_heads: Option<usize>,
+    /// The ranks of a sequence split round by the rows each holds, so the split is not
+    /// the one-device sample (`dinkster_nn::rounds_activations_by_call`). MiniMax-H3
+    /// checkpoints are not read for it.
+    pub rounds_by_share: bool,
     /// The call attaches controls to the model.
     pub controlled: bool,
 }

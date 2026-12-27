@@ -13,7 +13,10 @@ use dinkster_models::unified::{
 };
 use dinkster_models::wan::WanEngine;
 use std::path::Path;
-use support::{write_tiny_flux, write_tiny_qwen_image, write_tiny_wan, write_wan_header, HEADS};
+use support::{
+    write_fp8_wan_header, write_tiny_flux, write_tiny_qwen_image, write_tiny_wan, write_wan_header,
+    HEADS,
+};
 
 /// The heads `weights` state for their sequence split, read with their host layout from
 /// one opening of the checkpoint.
@@ -58,6 +61,29 @@ fn a_checkpoint_states_the_heads_its_sequence_split_divides() -> Result<()> {
     Ok(())
 }
 
+/// The planner reads, before anything is loaded, whether the ranks of a sequence split
+/// would each round activations on a scale of their own: a checkpoint of FP8 matrices
+/// that stores no activation scale says so, and one that stores them, or stores full
+/// precision, does not.
+#[test]
+fn a_checkpoint_states_whether_its_split_ranks_round_by_the_rows_they_hold() -> Result<()> {
+    let rounds = |path: &Path| -> Result<bool> {
+        let weights = WeightSpec::WanDiffusion { path: path.to_path_buf() };
+        Ok(weights.planned(None)?.1.expect("the weights sample").rounds_by_share)
+    };
+    let by_call = write_fp8_wan_header("fp8-by-call", false);
+    let stored = write_fp8_wan_header("fp8-stored", true);
+    let full = write_wan_header("full-precision", support::DIM);
+    assert!(rounds(&by_call)?);
+    assert!(!rounds(&stored)?);
+    assert!(!rounds(&full)?);
+    assert_eq!(stated(&by_call)?, Some(HEADS));
+    for path in [by_call, stored, full] {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 /// Wan publishes three widths, of 12, 24 and 40 heads, and a model of each width loads
 /// with the heads its checkpoint stated. A split that divides heads runs on a device
 /// count that divides them and is refused for one that does not, when the sample is
@@ -78,6 +104,7 @@ fn the_planner_gives_each_wan_width_the_ranks_its_heads_divide_among() -> Result
             let request = RankRequest {
                 requested: SamplingStrategy::parse(strategy)?,
                 sequence_heads: Some(heads),
+                rounds_by_share: false,
                 steps: 20,
                 cfg: 1.0,
                 has_negative: false,

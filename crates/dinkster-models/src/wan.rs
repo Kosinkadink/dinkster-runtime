@@ -615,11 +615,14 @@ impl WanEngine {
     }
 
     /// What is read of the checkpoint at `path` to plan a sample before it is loaded,
-    /// from one opening of it: `host_weight_capacity` and `sequence_heads`.
-    pub fn host_plan(path: &Path) -> Result<((usize, usize, usize), Option<usize>)> {
+    /// from one opening of it: `host_weight_capacity`, `sequence_heads`, and whether the
+    /// ranks of a sequence split round by the rows each holds
+    /// (`dinkster_nn::rounds_activations_by_call`).
+    pub fn host_plan(path: &Path) -> Result<((usize, usize, usize), Option<usize>, bool)> {
         let st = SafetensorsFile::open(path)?;
         let pfx = detect_wan_prefix(&st)?;
-        Ok((Self::capacity_of(&st, pfx)?, sequence_heads_of(&st, pfx)?))
+        let by_share = dinkster_nn::rounds_activations_by_call(&st)?;
+        Ok((Self::capacity_of(&st, pfx)?, sequence_heads_of(&st, pfx)?, by_share))
     }
 
     fn capacity_of(st: &SafetensorsFile, pfx: &str) -> Result<(usize, usize, usize)> {

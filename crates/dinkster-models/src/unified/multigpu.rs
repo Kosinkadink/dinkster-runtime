@@ -156,6 +156,9 @@ pub struct RankRequest<'a> {
     pub requested: SamplingStrategy,
     /// Attention heads the family's sequence split divides among ranks, if it has one.
     pub sequence_heads: Option<usize>,
+    /// The ranks of a sequence split round by the rows each holds
+    /// (`dinkster_nn::rounds_activations_by_call`).
+    pub rounds_by_share: bool,
     pub steps: usize,
     pub cfg: f32,
     pub has_negative: bool,
@@ -244,7 +247,14 @@ pub struct RankSelection {
     pub declined: Option<RankReason>,
     /// Why fewer devices run than were offered.
     pub limit: Option<RankReason>,
+    /// The sequence split that runs is not the one-device sample: its ranks round by
+    /// the rows each holds.
+    pub rounds_by_share: bool,
 }
+
+/// What a sample reports of a sequence split whose ranks round by the rows each holds.
+pub const ROUNDS_BY_SHARE: &str =
+    "each GPU rounds FP8 activations by the tokens it holds, so the output is not the one-GPU output";
 
 impl RankSelection {
     pub fn ranks(&self) -> usize {
@@ -260,7 +270,8 @@ impl RankSelection {
         }
     }
 
-    /// Empty when the requested split runs on every offered device.
+    /// Empty when the requested split runs on every offered device as one device would
+    /// run the sample.
     pub fn reason(&self) -> String {
         self.reason_naming(|place| place)
     }
@@ -269,8 +280,9 @@ impl RankSelection {
     pub fn reason_naming(&self, name: impl Fn(usize) -> usize) -> String {
         // One cause can both decline the request and limit what runs in its place.
         let limit = self.limit.filter(|&limit| Some(limit) != self.declined);
-        let parts: Vec<_> =
+        let mut parts: Vec<_> =
             self.declined.iter().chain(&limit).map(|r| r.naming(&name).to_string()).collect();
+        parts.extend(self.rounds_by_share.then(|| ROUNDS_BY_SHARE.to_string()));
         parts.join("; ")
     }
 }
@@ -498,13 +510,15 @@ fn choose_split(
         MultiGpuDiffusionMode::Window => request.windows.is_none().then_some(Reason::NoWindows),
         mode @ MultiGpuDiffusionMode::Blocks => match offer.blocks(request, offered)? {
             Ok((devices, limit)) => {
-                return Ok(RankSelection { mode, devices, declined: None, limit })
+                let rounds_by_share = false;
+                return Ok(RankSelection { mode, devices, declined: None, limit, rounds_by_share })
             }
             Err(reason) => Some(reason),
         },
         mode => match offer.sequence(request, offered) {
             Ok((devices, limit)) => {
-                return Ok(RankSelection { mode, devices, declined: None, limit })
+                let rounds_by_share = request.rounds_by_share;
+                return Ok(RankSelection { mode, devices, declined: None, limit, rounds_by_share })
             }
             Err(reason) => Some(reason),
         },
@@ -540,7 +554,8 @@ fn choose_split(
         None if wanted <= lanes => cause,
         None => offer.outside(),
     });
-    Ok(RankSelection { mode: MultiGpuDiffusionMode::Auto, devices, declined, limit })
+    let mode = MultiGpuDiffusionMode::Auto;
+    Ok(RankSelection { mode, devices, declined, limit, rounds_by_share: false })
 }
 
 /// Raw model calls already supply the timestep. Only sampler calls need sigma conversion.
@@ -717,6 +732,8 @@ pub struct UniversalMultiGpuEngine {
     family_kind: DiffusionFamilyKind,
     /// Attention heads the model's sequence split divides among ranks, if it has one.
     sequence_heads: Option<usize>,
+    /// The ranks of a sequence split round by the rows each holds.
+    rounds_by_share: bool,
     media_desc: FamilyMediaDescriptor,
     in_channels: usize,
     out_channels: usize,
@@ -808,6 +825,7 @@ impl UniversalMultiGpuEngine {
         let st_meta = SafetensorsFile::open(&path)
             .with_context(|| format!("Failed to inspect {}", path.display()))?;
         let family_kind = detect_diffusion_family(&st_meta)?;
+        let rounds_by_share = dinkster_nn::rounds_activations_by_call(&st_meta)?;
         drop(st_meta);
 
         let (meta_tx, meta_rx) = std::sync::mpsc::channel();
@@ -849,6 +867,7 @@ impl UniversalMultiGpuEngine {
             host_weights,
             family_kind,
             sequence_heads,
+            rounds_by_share,
             media_desc,
             in_channels,
             out_channels,
@@ -1256,6 +1275,7 @@ impl UniversalMultiGpuEngine {
         let request = RankRequest {
             requested: strategy,
             sequence_heads: self.sequence_heads,
+            rounds_by_share: self.rounds_by_share,
             steps: sigmas.len().saturating_sub(1),
             cfg: guider.cfg_scale,
             has_negative: neg_cond.is_some(),

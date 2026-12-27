@@ -7,6 +7,7 @@ fn request(requested: &str, heads: Option<usize>, cfg: f32) -> RankRequest<'stat
     RankRequest {
         requested: SamplingStrategy::parse(requested).unwrap(),
         sequence_heads: heads,
+        rounds_by_share: false,
         steps: 3,
         cfg,
         has_negative: true,
@@ -98,6 +99,21 @@ fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
     assert_eq!(
         chosen(&ulysses, 2, unlinked),
         ("single", 1, "GPU 1 has no usable direct link to the GPUs before it; each step needs one prediction".into())
+    );
+
+    // A checkpoint whose ranks would each round on a scale of their own says so of the
+    // sequence split that runs, beside what limits it, and of no other split.
+    let rounding = |split, cfg| RankRequest { rounds_by_share: true, ..request(split, H3_HEADS, cfg) };
+    assert_eq!(chosen(&rounding("sequence", 1.0), 2, all), ("sequence", 2, ROUNDS_BY_SHARE.into()));
+    assert_eq!(chosen(&rounding("ring", 1.0), 3, all), ("ring", 3, ROUNDS_BY_SHARE.into()));
+    assert_eq!(
+        chosen(&rounding("sequence", 1.0), 3, all).2,
+        format!("56 attention heads do not divide among 3 GPUs; {ROUNDS_BY_SHARE}")
+    );
+    assert_eq!(chosen(&rounding("guidance", 2.0), 2, all), ("guidance", 2, String::new()));
+    assert_eq!(
+        chosen(&rounding("ring", 2.0), 4, unlinked),
+        ("guidance", 2, "GPU 1 has no usable direct link to the GPUs before it; split CFG uses two GPUs".into())
     );
 
     let controlled = RankRequest { controlled: true, ..request("ring", H3_HEADS, 2.0) };
@@ -732,6 +748,7 @@ fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
         adapters: Vec::new(),
         family_kind: DiffusionFamilyKind::Flux1,
         sequence_heads: None,
+        rounds_by_share: false,
         media_desc: FamilyMediaDescriptor::flux_mmdit(),
         in_channels: 2,
         out_channels: 2,
