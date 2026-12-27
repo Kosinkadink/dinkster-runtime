@@ -46,6 +46,8 @@ PROBES = {
         "65df76e646451db71bc8c0185903c738875c0107658e84dbc9ab8b0b1e37ca76",
         {
             3598: "main",
+            3686: "bootstrap",
+            3690: "bootstrapped",
             1007: "providers",
             1011: "load_pack",
             1012: "pack_loaded",
@@ -60,6 +62,12 @@ PROBES = {
     "pack-sources/dinkster-minimax/dinkster_minimax/native.py": (
         "e02ad56bbfde771e81834fdecccffb0d2899dc182a5430324e893fec55db87c2",
         {
+            511: "tokenizer_import",
+            514: "inference_init",
+            515: "fallback_import",
+            516: "fallback_tokenizer",
+            519: "from_pretrained",
+            520: "special_tokens",
             556: "weights_path",
             557: "path_ready",
             560: "weight_plan",

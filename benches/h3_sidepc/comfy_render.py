@@ -79,9 +79,10 @@ def main():
         sigmas = load_file(f"controls/req{i}.safetensors")["sigmas"]
         torch.cuda.synchronize()
         start = time.perf_counter()
-        c = clip.encode_from_tokens(clip.tokenize(Path(f"prompt{i}.txt").read_text()))[
-            0
-        ]
+        tokens = clip.tokenize(Path(f"prompt{i}.txt").read_text())
+        tokenized = time.perf_counter()
+        c = clip.encode_from_tokens(tokens)[0]
+        del tokens
         encoded = time.perf_counter()
         seed = 41 + max(i, 1)
         gen = torch.Generator().manual_seed(seed)
@@ -156,6 +157,7 @@ def main():
             "dit_load": 0 if index else after_dit - after_vae,
             "lora_load": 0 if index else after_lora - after_dit,
             "setup": start - setup,
+            "tokenize": tokenized - start,
             "encode": encoded - start,
             "noise": noise - encoded,
             "drain": sample - noise,
