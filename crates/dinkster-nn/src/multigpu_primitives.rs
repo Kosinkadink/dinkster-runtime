@@ -1454,9 +1454,13 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
 
     // What the pass was settled to run in this block's exchange.
     let kernel = exchange_attention()?;
-    if is_causal && kernel != ExchangeAttention::Exact {
+    if is_causal && kernel == ExchangeAttention::CkInt8 {
         bail!("A sequence-split pass was settled to run {kernel:?} in a causal exchange");
     }
+    // Exact attention the pass settled on holds for a whole-head call as well, which
+    // otherwise follows the method the sample names.
+    let _exact = (kernel == ExchangeAttention::Exact)
+        .then(|| crate::current_attention_step_context().exact().install());
 
     let ring_idx = uc.rank / u_deg;
     // The rows of this rank's queries that are not padding, which ends the sequence.
@@ -1659,7 +1663,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                     dinkster_hal::memset_async(ring_final_dst.byte_add(at), 0, dq_local * 2, stream)?;
                 }
             }
-            ExchangeAttention::Exact => flash_attn_bf16_strided_out_checked(
+            ExchangeAttention::Exact | ExchangeAttention::Unsettled => flash_attn_bf16_strided_out_checked(
                 q_ring_ptr,
                 q_ring_stride_b,
                 q_ring_stride_s,
@@ -1831,7 +1835,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         head_dim,
                         stream,
                     )?,
-                    ExchangeAttention::Exact => flash_attn_bf16_lse_strided_out_checked(
+                    ExchangeAttention::Exact | ExchangeAttention::Unsettled => flash_attn_bf16_lse_strided_out_checked(
                         q_ring_ptr,
                         q_ring_stride_b,
                         q_ring_stride_s,

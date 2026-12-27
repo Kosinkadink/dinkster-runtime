@@ -101,6 +101,30 @@ fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
         ("single", 1, "GPU 1 has no usable direct link to the GPUs before it; each step needs one prediction".into())
     );
 
+    // A required Ring needs no link: every device with room takes part, and the ones
+    // without a link are reached through host memory, which the reason says. A
+    // preference for Ring, above, and a head split still need the link.
+    let hosted = |place| {
+        format!(
+            "GPU {place} has no usable direct link to the GPUs before it, so Ring passes keys \
+             and values through host memory"
+        )
+    };
+    assert_eq!(chosen(&request("require:ring", H3_HEADS, 2.0), 4, unlinked), ("ring", 4, hosted(1)));
+    assert_eq!(chosen(&request("require:ring_fp8", H3_HEADS, 1.0), 2, |_, _| false), ("ring_fp8", 2, hosted(1)));
+    let partly = select_ranks(&request("require:ring", H3_HEADS, 1.0), 4, None, one_way).unwrap();
+    assert_eq!((partly.devices.len(), partly.through_host), (4, Some(3)));
+    assert_eq!(chosen(&request("require:ring", H3_HEADS, 1.0), 4, all), ("ring", 4, String::new()));
+    let granted = RankBudgets { granted: &[0, 40, 90], whole: 100 };
+    let some = select_ranks(&request("require:ring", H3_HEADS, 1.0), 3, Some(granted), |_, _| false).unwrap();
+    assert_eq!((some.devices.clone(), some.through_host), (vec![1, 2], Some(2)));
+    assert_eq!(some.reason(), format!("GPU 0's memory grant keeps too little of the model on it; {}", hosted(2)));
+    let refused = select_ranks(&request("require:sequence", H3_HEADS, 1.0), 2, None, unlinked).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "Cannot run required GPU strategy sequence: GPU 1 has no usable direct link to the GPUs before it"
+    );
+
     // A checkpoint whose ranks would each round on a scale of their own gets no sequence
     // split, whatever the devices: a preference runs what the sample otherwise would and
     // says why, and a requirement fails. Its other splits are as any checkpoint's.
