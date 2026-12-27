@@ -423,28 +423,45 @@ pub fn uneven_shares_match_one_rank(
     Ok(())
 }
 
-/// Checks that ranks whose weights fill their devices give a split its scratch. Parking
-/// a rank gives up its scratch, and its device is then left no memory beyond what the
-/// rank holds once its weights are back. `split` predicts over the ranks through a group
-/// made before this is called, and must return what it returns with room to spare.
+/// Checks what a split does for scratch on ranks that were parked, which leaves them
+/// neither weights nor scratch on their devices. `split` predicts over the ranks through
+/// a group made before this is called.
+///
+/// Weights that come back fill their device, and a device then left no memory beyond
+/// what it holds still gives the split its scratch, from the weights, and the prediction
+/// it gave with room to spare. A device left no memory beyond what a parked rank holds
+/// has none for weights or scratch: the split is refused the memory, and the same ranks
+/// run the next split once they have room again.
 pub fn a_split_takes_its_scratch_from_weights<M: DiffusionModel>(
     ranks: &mut [M],
     mut split: impl FnMut(&mut [M]) -> Result<Vec<f32>>,
 ) -> Result<()> {
     let roomy = split(ranks)?;
-    let mut budgets = Vec::new();
-    for rank in ranks.iter_mut() {
-        let backend = rank.backend().clone();
-        backend.bind_thread();
-        rank.park_to_host()?;
-        rank.resume_on_gpu(0)?;
-        budgets.push(backend.vram_budget_bytes());
-        backend.set_budget_bytes(backend.allocated_vram_bytes());
-    }
-    let filled = split(ranks);
+    let budgets: Vec<_> = ranks.iter().map(|rank| rank.backend().vram_budget_bytes()).collect();
+    let leave = |ranks: &mut [M], weights: bool| -> Result<()> {
+        for rank in ranks.iter_mut() {
+            let backend = rank.backend().clone();
+            backend.bind_thread();
+            rank.park_to_host()?;
+            if weights {
+                rank.resume_on_gpu(0)?;
+            }
+            backend.set_budget_bytes(backend.allocated_vram_bytes());
+        }
+        Ok(())
+    };
+    leave(ranks, true)?;
+    assert_eq!(split(ranks)?, roomy, "a split of ranks whose weights fill their devices");
+
+    leave(ranks, false)?;
+    let refused = split(ranks).unwrap_err();
+    assert!(
+        refused.chain().any(|cause| cause.is::<dinkster_hal::DeviceMemoryRefused>()),
+        "{refused:#}"
+    );
     for (rank, budget) in ranks.iter().zip(budgets) {
         rank.backend().set_budget_bytes(budget);
     }
-    assert_eq!(filled?, roomy, "a split of ranks whose weights fill their devices");
+    assert_eq!(split(ranks)?, roomy, "a split after one that was refused memory");
     Ok(())
 }

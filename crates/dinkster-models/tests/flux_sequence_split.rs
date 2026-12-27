@@ -45,20 +45,22 @@ fn a_prediction_divided_among_ranks_is_the_prediction_of_one() -> Result<()> {
         UnifiedFluxModel::forward_sequence_f32(&mut ranks, &clique, config, latent, shape, &[0.637], cond)
     })?;
 
-    // Ranks that were parked come back without scratch, and a split still gets its own
-    // when their weights have filled the devices.
+    // Ranks that were parked take their scratch from weights that fill their devices,
+    // for BF16 and FP8 transfers.
     let cond = prompt(38);
     let shape = DiffusionTensorShape::bchw(1, LATENT_CHANNELS, 26, 22);
     let latent = values(shape.c * shape.h * shape.w, 3);
-    let config = Usp2dConfig::new(1, 2, false)?;
-    let backends = ranks[..2].iter().map(|rank| rank.backend().clone()).collect();
-    let clique = support::clique(backends, config, 38 + 13 * 11, SPLIT_HEADS)?;
-    support::a_split_takes_its_scratch_from_weights(&mut ranks[..2], |ranks| {
-        let mut ranks: Vec<&mut UnifiedFluxModel> = ranks.iter_mut().collect();
-        UnifiedFluxModel::forward_sequence_f32(
-            &mut ranks, &clique, config, &latent, shape, &[0.637], &cond,
-        )
-    })?;
+    for fp8 in [false, true] {
+        let config = Usp2dConfig::new(1, 2, fp8)?;
+        let backends = ranks[..2].iter().map(|rank| rank.backend().clone()).collect();
+        let clique = support::clique(backends, config, 38 + 13 * 11, SPLIT_HEADS)?;
+        support::a_split_takes_its_scratch_from_weights(&mut ranks[..2], |ranks| {
+            let mut ranks: Vec<&mut UnifiedFluxModel> = ranks.iter_mut().collect();
+            UnifiedFluxModel::forward_sequence_f32(
+                &mut ranks, &clique, config, &latent, shape, &[0.637], &cond,
+            )
+        })?;
+    }
 
     std::fs::remove_file(path)?;
     Ok(())
