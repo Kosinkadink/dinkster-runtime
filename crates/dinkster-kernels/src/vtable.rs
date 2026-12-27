@@ -36,7 +36,7 @@ pub struct TokenSampling {
 pub struct KernelVtable {
     pub kind: BackendKind,
     pub sample_sorted: Option<unsafe extern "C" fn(&TokenSampling, *mut c_void) -> i32>,
-    pub grouped_int8_mma: Option<unsafe extern "C" fn(a: *const i8, rows: *const f32, weight: *const u8, scales: *const u8, channels: *const f32, lut: *const f32, bias: *const f32, residual: *const c_void, gate: *const f32, segments: *const i32, out: *mut c_void, dtype: i32, m: i64, n: i64, k: i64, group_size: i32, bits: i32, epilogue: i32, stream: *mut c_void) -> bool>,
+    pub grouped_int8_mma: Option<unsafe extern "C" fn(a: *const i8, rows: *const f32, weight: *const u8, scales: *const u8, channels: *const f32, lut: *const f32, bias: *const f32, residual: *const c_void, gate: *const f32, segments: *const i32, out: *mut c_void, dtype: i32, m: i64, n: i64, k: i64, group_size: i32, bits: i32, epilogue: i32, scratch: *mut i8, available: usize, stream: *mut c_void) -> i32>,
     pub supports_ck_int8_sdpa: bool,
     pub supports_sol_spark_sparse: bool,
     pub has_cutlass_int8: fn() -> bool,
@@ -1957,7 +1957,7 @@ mod cuda_ffi {
     #[allow(improper_ctypes)]
     extern "C" {
         fn dk_cuda_sample_sorted(params: &TokenSampling, stream: *mut c_void) -> i32;
-        fn dk_grouped_int8_mma(a: *const i8, rows: *const f32, weight: *const u8, scales: *const u8, channels: *const f32, lut: *const f32, bias: *const f32, residual: *const c_void, gate: *const f32, segments: *const i32, out: *mut c_void, dtype: i32, m: i64, n: i64, k: i64, group_size: i32, bits: i32, epilogue: i32, stream: *mut c_void) -> bool;
+        fn dk_grouped_int8_mma(a: *const i8, rows: *const f32, weight: *const u8, scales: *const u8, channels: *const f32, lut: *const f32, bias: *const f32, residual: *const c_void, gate: *const f32, segments: *const i32, out: *mut c_void, dtype: i32, m: i64, n: i64, k: i64, group_size: i32, bits: i32, epilogue: i32, scratch: *mut i8, available: usize, stream: *mut c_void) -> i32;
         fn dk_cutlass_fallback_workspace_bytes() -> u64;
         fn dk_cutlass_workspace_probe_begin();
         fn dk_cutlass_workspace_probe_end() -> usize;

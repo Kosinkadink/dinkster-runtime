@@ -1444,6 +1444,18 @@ __device__ __forceinline__ int4 grouped_int8_fragment(const uint8_t* row, int64_
     return result;
 }
 
+#ifdef COMFY_HAVE_CUTLASS
+template <int Bits>
+__global__ void grouped_int8_unpack(const uint8_t* weight, const uint8_t* scales, const float* lut,
+                                    int4* tile, int columns, int k, int group_size) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= columns * (k / 16)) return;
+    int row = i / (k / 16);
+    tile[i] = grouped_int8_fragment<Bits>(weight + row * (k * Bits / 8), k, i % (k / 16),
+        lut, ue4m3_byte_to_f32(scales[i * 16 / group_size]));
+}
+#endif
+
 // Decode only the current MMA tile. A full INT8 projection can exceed the managed scratch.
 template <typename OutT, int Bits = 4>
 __global__ void __launch_bounds__(128) w4a8_mma_gemm_kernel(
@@ -3057,13 +3069,65 @@ bool dk_w4a8_mma_gemm(
     return false;
 }
 
-bool dk_grouped_int8_mma(const int8_t* a, const float* rows, const uint8_t* weight,
+#ifdef COMFY_HAVE_CUTLASS
+bool dk_grouped_bf16_tile(const int8_t*, const int8_t*, const float*, const float*, const float*,
+                          void*, int, int, int, int, cudaStream_t);
+void dk_cutlass_workspace_probe_begin();
+size_t dk_cutlass_workspace_probe_end();
+#endif
+
+// 1: direct, 2: tiled, 0: failed. Never replay a partially submitted projection.
+int dk_grouped_int8_mma(const int8_t* a, const float* rows, const uint8_t* weight,
     const uint8_t* scales, const float* channels, const float* lut, const float* bias,
     const void* residual, const float* gate, const int32_t* segments, void* out,
-    int dtype, int64_t m, int64_t n, int64_t k, int group_size, int bits, int epilogue, void* stream) {
+    int dtype, int64_t m, int64_t n, int64_t k, int group_size, int bits, int epilogue,
+    int8_t* scratch, size_t available, void* stream) {
     if (group_size < 16 || group_size % 16 || k % group_size || k % (bits == 6 ? 32 : 64)
         || (bits == 3 && !lut)) return false;
     if (m <= 0 || n <= 0 || k <= 0) return true;
+#ifdef COMFY_HAVE_CUTLASS
+    if (scratch && dtype == 2 && !epilogue && !residual && !gate && !segments &&
+        (bits == 3 || bits == 5 || bits == 6) && m >= 512 && n >= 512 && n % 128 == 0 &&
+        k >= 256 && k <= 28672 && k % 64 == 0 && m <= INT32_MAX / n &&
+        m <= INT32_MAX / k && n <= INT32_MAX / k &&
+        !((uintptr_t(a) | uintptr_t(scratch) | uintptr_t(out) | uintptr_t(bias) |
+           uintptr_t(channels) | uintptr_t(weight)) & 15)) {
+        const int tile = std::min<int64_t>(n, (24 << 20) / k / 128 * 128);
+        const size_t required = tile * k;
+        auto overlaps = [&](const void* ptr, size_t bytes) {
+            return ptr && uintptr_t(ptr) < uintptr_t(scratch) + required &&
+                   uintptr_t(scratch) < uintptr_t(ptr) + bytes;
+        };
+        if (available >= required && !overlaps(a, m*k) && !overlaps(rows, m*4) &&
+            !overlaps(weight, n*k*bits/8) && !overlaps(scales, n*k/group_size) &&
+            !overlaps(channels, n*4) && !overlaps(lut, 32) && !overlaps(bias, n*4) && !overlaps(out, m*n*2)) {
+            auto cuda_stream = static_cast<cudaStream_t>(stream);
+            auto gemm = [&](int first, int count) {
+                return dk_grouped_bf16_tile(a, scratch, rows, channels + first, bias ? bias + first : nullptr,
+                    static_cast<__nv_bfloat16*>(out) + first, m, count, k, n, cuda_stream);
+            };
+            // Both shapes must run without any implicit allocation before we write the first tile.
+            dk_cutlass_workspace_probe_begin();
+            bool ready = gemm(0, tile) && (n % tile == 0 || gemm(n - n % tile, n % tile));
+            if (dk_cutlass_workspace_probe_end() == 0 && ready) {
+                for (int first = 0; first < n; first += tile) {
+                    int count = std::min<int64_t>(tile, n - first);
+                    auto unpack = [&](auto width) {
+                        grouped_int8_unpack<decltype(width)::value><<<(count * (k/16) + 255) / 256, 256, 0, cuda_stream>>>(
+                            weight + first*k*bits/8, scales + first*k/group_size, lut,
+                            reinterpret_cast<int4*>(scratch), count, k, group_size);
+                    };
+                    if (bits == 6) unpack(std::integral_constant<int, 6>{});
+                    else if (bits == 5) unpack(std::integral_constant<int, 5>{});
+                    else unpack(std::integral_constant<int, 3>{});
+                    if (cudaPeekAtLastError() != cudaSuccess || !gemm(first, count) ||
+                        cudaPeekAtLastError() != cudaSuccess) return 0;
+                }
+                return 2;
+            }
+        }
+    }
+#endif
     dim3 grid((n + 63) / 64, (m + 63) / 64);
     auto launch = [&](auto value, auto width) {
         using T = decltype(value);

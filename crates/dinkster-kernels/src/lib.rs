@@ -1308,14 +1308,15 @@ pub unsafe fn dk_w4a8_unpack_i8_tile(w_q4: *const u8, s_rel_e4m3: *const u8, cod
 }
 
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn dk_grouped_int8_mma(a: *const i8, rows: *const f32, weight: *const u8, scales: *const u8, channels: *const f32, lut: *const f32, bias: *const f32, residual: *const c_void, gate: *const f32, segments: *const i32, out: *mut c_void, dtype: i32, m: i64, n: i64, k: i64, group_size: i32, bits: i32, epilogue: i32, stream: *mut c_void) -> Result<()> {
+pub unsafe fn dk_grouped_int8_mma(a: *const i8, rows: *const f32, weight: *const u8, scales: *const u8, channels: *const f32, lut: *const f32, bias: *const f32, residual: *const c_void, gate: *const f32, segments: *const i32, out: *mut c_void, dtype: i32, m: i64, n: i64, k: i64, group_size: i32, bits: i32, epilogue: i32, scratch: *mut i8, available: usize, stream: *mut c_void) -> Result<()> {
     let table = active_kernel_vtable();
     let Some(gemm) = table.grouped_int8_mma else {
         bail!("W{bits}A8 is unavailable on {:?}", table.kind);
     };
-    trace::note("dk_grouped_int8_mma");
-    if !gemm(a, rows, weight, scales, channels, lut, bias, residual, gate, segments, out, dtype, m, n, k, group_size, bits, epilogue, stream) {
-        bail!("W{bits}A8 MMA launch failed for M={m}, N={n}, K={k}");
+    match gemm(a, rows, weight, scales, channels, lut, bias, residual, gate, segments, out, dtype, m, n, k, group_size, bits, epilogue, scratch, available, stream) {
+        1 => trace::note("dk_grouped_int8_mma"),
+        2 => trace::note("dk_grouped_bf16_tile"),
+        _ => bail!("W{bits}A8 launch failed for M={m}, N={n}, K={k}"),
     }
     Ok(())
 }
