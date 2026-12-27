@@ -4076,6 +4076,16 @@ pub fn pack_combined_linears_col_sharded(
     Ok(spec)
 }
 
+/// Rank `rank`'s rows of each of `weights`, whose rows divide evenly among `world_size`
+/// ranks: one run of each weight's bytes.
+fn rank_rows<'a>(weights: &[&'a [u8]], rank: usize, world_size: usize) -> Vec<&'a [u8]> {
+    let rows = |w: &&'a [u8]| {
+        let local = w.len() / world_size;
+        &w[rank * local..(rank + 1) * local]
+    };
+    weights.iter().map(rows).collect()
+}
+
 fn pack_combined_linears_col_sharded_pieces(
     st: &SafetensorsFile,
     prefixes: &[&str],
@@ -4088,6 +4098,9 @@ fn pack_combined_linears_col_sharded_pieces(
     let first_spec = st.module_quant_spec(prefixes[0])?;
     let (_, in_features) = st.linear_logical_shape(prefixes[0])?;
     let any_bias = prefixes.iter().any(|p| st.contains(&format!("{p}.bias")));
+    let sibling_weights = || -> Result<Vec<&[u8]>> {
+        prefixes.iter().map(|p| st.bytes(&format!("{p}.weight"))).collect()
+    };
 
     let same_pqs = {
         let p0_key = format!("{}.pre_quant_scale", prefixes[0]);
@@ -4217,19 +4230,16 @@ fn pack_combined_linears_col_sharded_pieces(
                     full_prec |= fp;
                 }
             }
-            let (w_off, dst_w) = builder.alloc_aligned_slice(total_local_out * in_features);
+            let w_off = builder.push_joined(
+                total_local_out * in_features,
+                &rank_rows(&sibling_weights()?, rank, world_size),
+            );
             let mut all_sc = Vec::with_capacity(total_local_out);
             let mut all_bias = Vec::new();
-            let mut cur_w = 0usize;
             for &p in prefixes {
                 let (out_n, _) = st.linear_logical_shape(p)?;
                 let local_n = out_n / world_size;
                 let row_start = rank * local_n;
-                let byte_start = row_start * in_features;
-                let byte_len = local_n * in_features;
-                let w_slice = &st.bytes(&format!("{p}.weight"))?[byte_start..byte_start + byte_len];
-                par_copy_bytes(&mut dst_w[cur_w..cur_w + byte_len], w_slice);
-                cur_w += byte_len;
                 let sc = read_fp8_weight_scale_vec(st, p)?;
                 if sc.len() == 1 {
                     all_sc.extend(std::iter::repeat(sc[0]).take(local_n));
@@ -4295,20 +4305,17 @@ fn pack_combined_linears_col_sharded_pieces(
                 }
                 total_local_out += out_n / world_size;
             }
-            let (w_off, dst_w) = builder.alloc_aligned_slice(total_local_out * in_features);
+            let w_off = builder.push_joined(
+                total_local_out * in_features,
+                &rank_rows(&sibling_weights()?, rank, world_size),
+            );
             let mut all_sc = Vec::with_capacity(total_local_out);
             let mut all_bias = Vec::new();
-            let mut cur_w = 0usize;
 
             for &p in prefixes {
                 let out_n = st.meta(&format!("{p}.weight"))?.shape[0];
                 let local_n = out_n / world_size;
                 let row_start = rank * local_n;
-                let byte_start = row_start * in_features;
-                let byte_len = local_n * in_features;
-                let w_slice = &st.bytes(&format!("{p}.weight"))?[byte_start..byte_start + byte_len];
-                par_copy_bytes(&mut dst_w[cur_w..cur_w + byte_len], w_slice);
-                cur_w += byte_len;
 
                 let w_sc_key = format!("{p}.weight_scale");
                 let sc = if st.contains(&w_sc_key) {
@@ -4366,21 +4373,33 @@ fn pack_combined_linears_col_sharded_pieces(
                 }
                 total_local_out += out_n / world_size;
             }
-            let (w_off, dst_w) = builder.alloc_aligned_slice(total_local_out * in_features * 2);
-            let mut cur_w = 0usize;
+            // Siblings the file holds as BF16, every one, are pushed from the file: a
+            // rank's rows of each are one run of its bytes. With one that is converted,
+            // each is written into the reservation.
+            let all_stored = prefixes
+                .iter()
+                .all(|p| matches!(st.module_quant_spec(p), Ok(QuantSpec::Unquantized(DType::BF16))));
+            let w_off = if all_stored {
+                builder.push_joined(
+                    total_local_out * in_features * 2,
+                    &rank_rows(&sibling_weights()?, rank, world_size),
+                )
+            } else {
+                let (w_off, dst_w) = builder.alloc_aligned_slice(total_local_out * in_features * 2);
+                let mut cur_w = 0usize;
+                for &p in prefixes {
+                    let full_bf16 = st.read_bf16_bytes(&format!("{p}.weight"))?;
+                    let rows = rank_rows(&[&full_bf16[..]], rank, world_size)[0];
+                    par_copy_bytes(&mut dst_w[cur_w..cur_w + rows.len()], rows);
+                    cur_w += rows.len();
+                }
+                w_off
+            };
             let mut all_b = Vec::new();
             for &p in prefixes {
                 let out_n = st.meta(&format!("{p}.weight"))?.shape[0];
                 let local_n = out_n / world_size;
                 let row_start = rank * local_n;
-                let full_bf16 = st.read_bf16_bytes(&format!("{p}.weight"))?;
-                let byte_start = row_start * in_features * 2;
-                let byte_len = local_n * in_features * 2;
-                par_copy_bytes(
-                    &mut dst_w[cur_w..cur_w + byte_len],
-                    &full_bf16[byte_start..byte_start + byte_len],
-                );
-                cur_w += byte_len;
                 if any_bias {
                     let bk = format!("{p}.bias");
                     if st.contains(&bk) {
