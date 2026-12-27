@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 tag, policy, *cases = sys.argv[1:]
@@ -19,6 +20,7 @@ assert not any(
         "SM86_LOG",
         "SM86_TRACE",
         "H3_CAPTURE",
+        "DK_LOAD_TRACE",
     )
 )
 if "-capture-" in tag:
@@ -30,6 +32,13 @@ if "-capture-" in tag:
             Path("profile74.dll").resolve(strict=True)
         )
         os.environ["SM86_TRACE"] = str(capture / "stock")
+if "-first-trace-" in tag:
+    assert "-capture-" not in tag and "ck2" not in tag
+    os.environ["CUDA_INJECTION64_PATH"] = str(
+        Path("profile74.dll").resolve(strict=True)
+    )
+    os.environ["SM86_TRACE"] = str(Path(tag).resolve())
+    os.environ["DK_LOAD_TRACE"] = "1"
 os.environ.update(
     PYTHONPATH=str(Path("comfy").resolve()),
     HF_HUB_OFFLINE="1",
@@ -48,7 +57,17 @@ with open(tag + "-gpu.csv", "x") as f:
         ],
         stdout=f,
     )
+    monitor = None
     try:
+        if "-first-" in tag:
+            assert "ck2" not in tag
+            monitor = subprocess.Popen(
+                [sys.executable, "-I", "-B", scripts / "residency.py", tag],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            )
+            assert monitor.stdout.readline().strip() == b"ready"
+        print("driver_launch_ns", time.time_ns())
         if tag.startswith("managed-"):
             m = Path("managed-h3full").resolve()
             os.environ.pop("PYTHONPATH")
@@ -94,3 +113,6 @@ with open(tag + "-gpu.csv", "x") as f:
     finally:
         proc.terminate()
         proc.wait()
+        if monitor:
+            monitor.communicate(timeout=15)
+            assert monitor.returncode == 0

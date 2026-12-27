@@ -39,12 +39,19 @@ def main():
         str(Path(row.split()[1]).resolve())
         for row in Path("models.sha256").read_text().splitlines()
     ]
+    torch.cuda.synchronize()
+    ready = time.time_ns()
+    setup = time.perf_counter()
     clip = comfy.sd.load_clip(ckpt_paths=[te], clip_type=comfy.sd.CLIPType.MINIMAX)
+    after_clip = time.perf_counter()
     video, audio = [
         comfy.sd.VAE(sd=comfy.utils.load_torch_file(path)) for path in (vv, audio_path)
     ]
+    after_vae = time.perf_counter()
     p = comfy.sd.load_diffusion_model(ck)
+    after_dit = time.perf_counter()
     p, _ = comfy.sd.load_lora_for_models(p, None, load_file(lora), 1.0, 0.0)
+    after_lora = time.perf_counter()
     assert (
         p.is_dynamic()
         and len(p.patches) == 208
@@ -65,21 +72,26 @@ def main():
             dispatch["optimized"] += 1
             return fallback(*args, **kwargs)
 
-    for i in map(int, cases):
+    for index, i in enumerate(map(int, cases)):
+        if index:
+            ready = time.time_ns()
+            setup = time.perf_counter()
         sigmas = load_file(f"controls/req{i}.safetensors")["sigmas"]
         torch.cuda.synchronize()
-        start = time.monotonic()
+        start = time.perf_counter()
         c = clip.encode_from_tokens(clip.tokenize(Path(f"prompt{i}.txt").read_text()))[
             0
         ]
+        encoded = time.perf_counter()
         seed = 41 + max(i, 1)
         gen = torch.Generator().manual_seed(seed)
         z = [
             torch.randn(shape, generator=gen)[None]
             for shape in ((24, 22, 82, 46), (32, 2, 122))
         ]
+        noise = time.perf_counter()
         torch.cuda.synchronize()
-        sample = time.monotonic()
+        sample = time.perf_counter()
         result = comfy.sample.sample(
             p,
             NestedTensor(z),
@@ -95,7 +107,7 @@ def main():
             sigmas=sigmas,
         )
         torch.cuda.synchronize()
-        decode = time.monotonic()
+        decode = time.perf_counter()
         x, y = result.unbind()
         if capture:
             dispatch.clear()
@@ -104,7 +116,7 @@ def main():
             begin_ns = time.time_ns()
         pixels = video.decode(x).cpu()[0]
         torch.cuda.synchronize()
-        sound = time.monotonic()
+        sound = time.perf_counter()
         if capture:
             print("decode_utc_ns", i, begin_ns, time.time_ns())
             comfy.quant_ops.ck.int8_attention = original
@@ -120,11 +132,11 @@ def main():
                 pixels.float().contiguous().numpy().tofile(f)
         track = vae_decode_audio(audio, {"samples": y})
         torch.cuda.synchronize()
-        export = time.monotonic()
+        export = time.perf_counter()
         assert track["sample_rate"] == 32000 and pixels.shape == (73, 1312, 736, 3)
         movie = CreateVideo.execute(pixels, 24.0, track)[0]
         SaveVideo.execute(movie, str(i), "mp4", {"codec": "h264"})
-        end = time.monotonic()
+        end = time.perf_counter()
         (path,) = out.glob(f"{i}_*.mp4")
         with av.open(str(path)) as container:
             (vs,) = container.streams.video
@@ -138,6 +150,16 @@ def main():
             )
             assert abs(float(vs.duration * vs.time_base) - 73 / 24) < 1e-5
         times = {
+            "ready_ns": ready,
+            "clip_load": 0 if index else after_clip - setup,
+            "vae_load": 0 if index else after_vae - after_clip,
+            "dit_load": 0 if index else after_dit - after_vae,
+            "lora_load": 0 if index else after_lora - after_dit,
+            "setup": start - setup,
+            "encode": encoded - start,
+            "noise": noise - encoded,
+            "drain": sample - noise,
+            "through_save": end - setup,
             "text": sample - start,
             "sample": decode - sample,
             "video": sound - decode,

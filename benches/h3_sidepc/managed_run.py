@@ -178,6 +178,7 @@ assert not any(
 )
 try:
     start = time.monotonic()
+    print("supervisor_launch_ns", time.time_ns())
     subprocess.run(
         [*supervisor, "start", "--yes", "--port", port, "--gpu", device, *frontend],
         check=True,
@@ -210,6 +211,7 @@ try:
         return set(mounts) <= {m["id"] for m in rows if m.get("state") == "ready"}
 
     wait(ready)
+    print("mounts_ready_ns", time.time_ns())
     for i in map(int, cases):
         nodes["text"]["inputs"]["prompt"] = Path(f"prompt{i}.txt").read_text()
         nodes["prepare"]["inputs"]["noise_seed"] = 41 + max(1, i)
@@ -231,8 +233,10 @@ try:
         )
         assert body == reference
         (out / f"{i}.request.json").write_text(json.dumps(body))
+        submitted = time.time_ns()
         start = time.monotonic()
         resp = api("/api/jobs", body)
+        accepted = time.time_ns()
         states = []
         while time.monotonic() - start < 600:
             j = api("/api/jobs/" + body["clientId"] + "/" + body["jobId"])
@@ -244,7 +248,15 @@ try:
                 break
             time.sleep(0.1)
         (out / f"{i}.json").write_text(
-            json.dumps({"job": j, "request_s": elapsed, "states": states})
+            json.dumps(
+                {
+                    "job": j,
+                    "request_s": elapsed,
+                    "states": states,
+                    "submit_ns": submitted,
+                    "accepted_ns": accepted,
+                }
+            )
         )
         (out / f"{i}.events.json").write_text(
             json.dumps(api("/api/jobs/by-ref/" + j["jobRef"] + "/events?after=0"))
