@@ -443,9 +443,9 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
             Some(&rank) => Reason::PeerAccess { rank },
             None => self.outside(),
         };
-        // No memory grant lets such a split run without a link, so the link is the
-        // reason when a grant stands in the way as well. The sampler is given no budgets
-        // and names the link too.
+        // No memory grant lets a split run without a link, so the link is the reason
+        // when a grant stands in the way as well. The sampler is given no budgets and
+        // names the link too.
         if linked < 2 && matches!(outside, Reason::PeerAccess { .. }) {
             return Err(outside);
         }
