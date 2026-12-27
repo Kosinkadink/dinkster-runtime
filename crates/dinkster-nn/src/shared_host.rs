@@ -1109,7 +1109,9 @@ impl SharedHostWeights {
         let mut slot = self.blocks[i].lock().unwrap();
         slot.packed_len = blob.len();
         slot.note_pack(trace);
-        if slot.packed.is_none() {
+        // Another holder of these weights may have made a host copy of the block while
+        // the produced bytes were copied out, with no block locked.
+        if slot.packed.is_none() && !slot.covers(0, blob.len()) {
             slot.packed = Some(Arc::new(packed));
         }
     }
@@ -1882,7 +1884,9 @@ impl SharedHostWeights {
                 .flatten();
             let mut slot = self.blocks[i].lock().unwrap();
             let unchanged = !slot.dirty_host_mutation && !slot.merge_lost && slot.packed_len == len;
-            if let (Some(produced), true, None) = (produced, unchanged, &slot.packed) {
+            // Another holder may have made a host copy of the block while this one read it.
+            let lacks_copy = !slot.covers(0, len);
+            if let (Some(produced), true, true, None) = (produced, unchanged, lacks_copy, &slot.packed) {
                 slot.packed = Some(Arc::new(produced));
             }
         }
