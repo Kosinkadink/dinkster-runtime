@@ -15,7 +15,10 @@ pub enum MultiGpuDiffusionMode {
     Guidance,
     Window,
     Sequence,
-    Ring { fp8: bool },
+    /// `through_host`: the devices have no direct link, and the ranks pass keys and
+    /// values through host memory. No name asks for it: the choice of a sample's ranks
+    /// sets it for a required Ring over such devices.
+    Ring { fp8: bool, through_host: bool },
     /// The model's blocks split over the devices in order, each device holding its own.
     /// Its name is `weights`.
     Blocks,
@@ -43,8 +46,8 @@ impl MultiGpuDiffusionMode {
             "guidance" | "cfg" | "split_cfg" => Self::Guidance,
             "window" | "windows" | "tile" | "multidiffusion" | "context_windows" => Self::Window,
             "sequence" | "ulysses" => Self::Sequence,
-            "ring" => Self::Ring { fp8: false },
-            "ring_fp8" => Self::Ring { fp8: true },
+            "ring" => Self::Ring { fp8: false, through_host: false },
+            "ring_fp8" => Self::Ring { fp8: true, through_host: false },
             "weights" => Self::Blocks,
             _ => bail!("Unsupported mgpu_mode '{s}'"),
         })
@@ -56,8 +59,8 @@ impl MultiGpuDiffusionMode {
             Self::Guidance => "guidance",
             Self::Window => "window",
             Self::Sequence => "sequence",
-            Self::Ring { fp8: false } => "ring",
-            Self::Ring { fp8: true } => "ring_fp8",
+            Self::Ring { fp8: false, .. } => "ring",
+            Self::Ring { fp8: true, .. } => "ring_fp8",
             Self::Blocks => "weights",
         }
     }

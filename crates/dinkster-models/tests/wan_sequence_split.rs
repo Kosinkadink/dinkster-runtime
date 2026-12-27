@@ -79,6 +79,12 @@ fn a_prediction_divided_among_ranks_is_the_prediction_of_one() -> Result<()> {
         let packed = run(&mut ranks[..count], Usp2dConfig::new(heads, ring, true)?, shape)?;
         assert!(difference(&packed, expected) < 0.03, "{heads} by {ring} ranks with FP8");
         assert_ne!(packed, exact, "FP8 transfers left the prediction as it was");
+        // Ring alone passes the same keys and values through host memory when asked.
+        if heads == 1 {
+            let hosted = Usp2dConfig::new(1, ring, false)?.through_host_memory()?;
+            let hosted = run(&mut ranks[..count], hosted, shape)?;
+            assert_eq!(hosted, exact, "{ring} ranks through host memory");
+        }
     }
 
     // Each frame has a timestep of its own, and a rank reads those of its own tokens.
