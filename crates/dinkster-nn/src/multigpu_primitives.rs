@@ -39,8 +39,8 @@ use dinkster_kernels::{
     dk_p2p_pack_bf16_to_fp8_checked, dk_p2p_unpack_fp8_to_bf16_checked,
     dk_ulysses_scatter_heads_to_seq_p2p_bf16, dk_ulysses_scatter_heads_to_seq_p2p_fp8_checked,
     dk_ulysses_scatter_seq_to_heads_p2p_bf16, dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked,
-    flash_attn_bf16_lse_strided_out_checked, flash_attn_bf16_strided_out_checked,
-    p2p_fp8_packed_bytes,
+    exchange_attention, exchange_ck_int8_attn_bf16, flash_attn_bf16_lse_strided_out_checked,
+    flash_attn_bf16_strided_out_checked, p2p_fp8_packed_bytes, ExchangeAttention,
 };
 use dinkster_safetensors::SafetensorsFile;
 use std::ffi::c_void;
@@ -1400,6 +1400,12 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
         );
     }
 
+    // What the schedule asks of this block's exchange, where the exchange can run it.
+    // A rank that must refuse does so before it queues a kernel that waits for a peer.
+    let kernel = exchange_attention(
+        r_deg > 1, is_causal, uc.s_global, s_ring, s_ring, hq_local, hkv_local, head_dim,
+    )?;
+
     let ring_idx = uc.rank / u_deg;
     let u_idx = uc.rank % u_deg;
     let stream = uc.lane_backend.compute_stream();
@@ -1566,28 +1572,53 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
 
     if r_deg == 1 {
         let skv_valid = uc.s_global.min(s_ring).max(1);
-        flash_attn_bf16_strided_out_checked(
-            q_ring_ptr,
-            q_ring_stride_b,
-            q_ring_stride_s,
-            uc.peer_region(uc.rank, 1) as *const c_void,
-            s_ring * dkv_local,
-            dkv_local,
-            uc.peer_region(uc.rank, 2) as *const c_void,
-            s_ring * dkv_local,
-            dkv_local,
-            ring_final_dst,
-            ring_final_stride_b,
-            ring_final_stride_s,
-            b,
-            s_ring,
-            skv_valid,
-            hq_local,
-            hkv_local,
-            head_dim,
-            is_causal,
-            stream,
-        )?;
+        let (keys, values) = (uc.peer_region(uc.rank, 1), uc.peer_region(uc.rank, 2));
+        match kernel {
+            ExchangeAttention::CkInt8 => exchange_ck_int8_attn_bf16(
+                q_ring_ptr,
+                q_ring_stride_b,
+                q_ring_stride_s,
+                keys,
+                s_ring * dkv_local,
+                dkv_local,
+                values,
+                s_ring * dkv_local,
+                dkv_local,
+                ring_final_dst,
+                ring_final_stride_b,
+                ring_final_stride_s,
+                std::ptr::null_mut(),
+                b,
+                s_ring,
+                skv_valid,
+                hq_local,
+                hkv_local,
+                head_dim,
+                stream,
+            )?,
+            ExchangeAttention::Exact => flash_attn_bf16_strided_out_checked(
+                q_ring_ptr,
+                q_ring_stride_b,
+                q_ring_stride_s,
+                keys,
+                s_ring * dkv_local,
+                dkv_local,
+                values,
+                s_ring * dkv_local,
+                dkv_local,
+                ring_final_dst,
+                ring_final_stride_b,
+                ring_final_stride_s,
+                b,
+                s_ring,
+                skv_valid,
+                hq_local,
+                hkv_local,
+                head_dim,
+                is_causal,
+                stream,
+            )?,
+        }
     } else {
         let (dma_ready_ev, dma_done_ev) = uc.ring_events.as_ref().unwrap();
         // Count which ring steps carry valid (non-padded) KV tokens for this rank so the final
@@ -1712,29 +1743,55 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             let src_r = (ring_idx + r_deg - step) % r_deg;
             let skv_valid = uc.s_global.saturating_sub(src_r * s_ring).min(s_ring);
             if skv_valid > 0 {
-                flash_attn_bf16_lse_strided_out_checked(
-                    q_ring_ptr,
-                    q_ring_stride_b,
-                    q_ring_stride_s,
-                    uc.peer_region(uc.rank, cur_k_reg) as *const c_void,
-                    s_ring * dkv_local,
-                    dkv_local,
-                    uc.peer_region(uc.rank, cur_v_reg) as *const c_void,
-                    s_ring * dkv_local,
-                    dkv_local,
-                    uc.step_o_bf16,
-                    s_ring * dq_local,
-                    dq_local,
-                    uc.step_lse_f32,
-                    b,
-                    s_ring,
-                    skv_valid,
-                    hq_local,
-                    hkv_local,
-                    head_dim,
-                    false,
-                    stream,
-                )?;
+                let (keys, values) =
+                    (uc.peer_region(uc.rank, cur_k_reg), uc.peer_region(uc.rank, cur_v_reg));
+                match kernel {
+                    ExchangeAttention::CkInt8 => exchange_ck_int8_attn_bf16(
+                        q_ring_ptr,
+                        q_ring_stride_b,
+                        q_ring_stride_s,
+                        keys,
+                        s_ring * dkv_local,
+                        dkv_local,
+                        values,
+                        s_ring * dkv_local,
+                        dkv_local,
+                        uc.step_o_bf16,
+                        s_ring * dq_local,
+                        dq_local,
+                        uc.step_lse_f32,
+                        b,
+                        s_ring,
+                        skv_valid,
+                        hq_local,
+                        hkv_local,
+                        head_dim,
+                        stream,
+                    )?,
+                    ExchangeAttention::Exact => flash_attn_bf16_lse_strided_out_checked(
+                        q_ring_ptr,
+                        q_ring_stride_b,
+                        q_ring_stride_s,
+                        keys,
+                        s_ring * dkv_local,
+                        dkv_local,
+                        values,
+                        s_ring * dkv_local,
+                        dkv_local,
+                        uc.step_o_bf16,
+                        s_ring * dq_local,
+                        dq_local,
+                        uc.step_lse_f32,
+                        b,
+                        s_ring,
+                        skv_valid,
+                        hq_local,
+                        hkv_local,
+                        head_dim,
+                        false,
+                        stream,
+                    )?,
+                }
                 let finalize_ptr = if step == last_valid_step {
                     ring_final_dst
                 } else {
@@ -2029,11 +2086,12 @@ impl<'a> SequenceRank<'a> {
 /// ends with `SequenceRank::finish`.
 ///
 /// The exchange runs attention kernels of its own on shares of the heads and tokens, so
-/// the attention method a schedule asks for cannot run in it. Before any rank starts,
-/// `AttentionStepContext::for_exchange` settles the schedule for every block of the
-/// pass: a preferred method is reported as replaced, a required one fails here, and the
-/// ranks run exact attention in the exchange. Attention a rank runs outside it, as Wan's
-/// over its text and image, keeps the schedule.
+/// of the methods a schedule can ask for it runs only those it has a kernel for. Before
+/// any rank starts, `AttentionStepContext::for_exchange` settles the schedule for every
+/// block of the pass: another preferred method is reported as replaced by exact
+/// attention, another required one fails here. A method the exchange can run is chosen
+/// and reported by each rank in `exec_usp2d_attention_bf16_strided_out`. Attention a
+/// rank runs outside the exchange, as Wan's over its text and image, keeps the schedule.
 ///
 /// Returns what each rank returned, in rank order, for `settle_rank_pass`.
 pub fn run_sequence_ranks<L: Send, T: Send>(

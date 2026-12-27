@@ -8,7 +8,10 @@ use anyhow::{bail, Result};
 use std::ffi::c_void;
 
 mod attention_schedule;
-pub use attention_schedule::{AttentionSchedule, AttentionSite};
+pub use attention_schedule::{
+    exchange_attention, exchange_ck_int8_attn_bf16, AttentionSchedule, AttentionSite,
+    ExchangeAttention, ExchangePlan,
+};
 
 pub mod dispatch;
 pub use dispatch::*;
@@ -2113,6 +2116,8 @@ pub fn set_default_attention_policy(policy: AttentionPrecisionPolicy) {
 #[derive(Debug, Clone)]
 pub struct AttentionStepContext {
     pub schedule: Option<std::sync::Arc<AttentionSchedule>>,
+    /// Set by `for_exchange` for the ranks of a sequence exchange under a schedule.
+    pub exchange: Option<std::sync::Arc<ExchangePlan>>,
     pub site: AttentionSite,
     pub active: bool,
     pub policy: AttentionPrecisionPolicy,
@@ -2125,6 +2130,7 @@ impl Default for AttentionStepContext {
     fn default() -> Self {
         Self {
             schedule: None,
+            exchange: None,
             site: AttentionSite::SelfAttention,
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
@@ -2145,6 +2151,7 @@ impl AttentionStepContext {
     pub fn with_options(options: AttentionOptions, step_idx: usize, total_steps: usize) -> Self {
         Self {
             schedule: None,
+            exchange: None,
             site: AttentionSite::SelfAttention,
             active: true,
             policy: options.policy,
@@ -2230,6 +2237,7 @@ std::thread_local! {
     static TLS_ATTN_STEP_CTX: std::cell::RefCell<AttentionStepContext> =
         const { std::cell::RefCell::new(AttentionStepContext {
             schedule: None,
+            exchange: None,
             site: AttentionSite::SelfAttention,
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
