@@ -8,12 +8,12 @@ use anyhow::Result;
 use dinkster_hal::multigpu::MultiGpuCommClique;
 use dinkster_hal::{BackendKind, BackendRegistry, CudaBackend, VmmAllocation};
 use dinkster_kernels::{
-    dk_set_attention_workspace, flash_attn_bf16_strided_out_checked, AttentionPrecisionPolicy,
-    AttentionSchedule, AttentionStepContext,
+    dk_set_attention_workspace, exchange_ck_int8_attn_bf16, flash_attn_bf16_strided_out_checked,
+    AttentionPrecisionPolicy, AttentionSchedule, AttentionStepContext,
 };
 use dinkster_nn::multigpu_primitives::{
     exec_usp2d_attention_bf16_strided_out, run_sequence_ranks, settle_rank_pass,
-    Usp2dScratchLayout,
+    SequenceAttention, Usp2dScratchLayout,
 };
 use dinkster_nn::{AttentionBlockGuard, Usp2dConfig};
 use half::bf16;
@@ -45,6 +45,49 @@ impl Rows {
         let k = (0..tokens * ROW).map(|at| held(offset[at % ROW] + 1.5 * next())).collect();
         let v = (0..tokens * ROW).map(|_| held(next())).collect();
         Self { tokens, q, k, v }
+    }
+
+    /// Rows where every query scores the first key about 6.5 above each of the others,
+    /// so a row's weights are one large one and a long tail of weights near 0.4/255 of
+    /// it that together outweigh it. Rounded to UINT8 in the tile of the large one, the
+    /// tail there is nothing.
+    fn long_tail(tokens: usize) -> Self {
+        let mut rows = Self::new(tokens);
+        let side: Vec<f32> = (0..ROW).map(|at| if (at * 7) % 3 == 0 { -1.0 } else { 1.0 }).collect();
+        let held = |value: f32| bf16::from_f32(value).to_f32();
+        for (at, q) in rows.q.iter_mut().enumerate() {
+            *q = held(0.2 * *q + 0.75 * side[at % ROW]);
+        }
+        let offset = rows.k[..ROW].to_vec();
+        for (at, k) in rows.k.iter_mut().enumerate() {
+            let about = offset[at % ROW] + 0.05 * (*k - offset[at % ROW]);
+            *k = held(if at < ROW { about + 0.76 * side[at] } else { about });
+        }
+        rows
+    }
+
+    /// For each head and then each of the first `queries` rows, the natural log of the
+    /// sum of exp of its scores over the first `keys` keys, in double precision.
+    fn statistic(&self, queries: usize, keys: usize) -> Vec<f32> {
+        let at = |rows: &[f32], row: usize, head: usize| {
+            let start = row * ROW + head * WIDTH;
+            rows[start..start + WIDTH].iter().map(|&x| x as f64).collect::<Vec<_>>()
+        };
+        let mut sums = Vec::with_capacity(HEADS * queries);
+        for head in 0..HEADS {
+            let held: Vec<Vec<f64>> = (0..keys).map(|row| at(&self.k, row, head)).collect();
+            for row in 0..queries {
+                let query = at(&self.q, row, head);
+                let scores: Vec<f64> = held
+                    .iter()
+                    .map(|key| query.iter().zip(key).map(|(a, b)| a * b).sum::<f64>() / (WIDTH as f64).sqrt())
+                    .collect();
+                let most = scores.iter().cloned().fold(f64::MIN, f64::max);
+                let total: f64 = scores.iter().map(|score| (score - most).exp()).sum();
+                sums.push((most + total.ln()) as f32);
+            }
+        }
+        sums
     }
 
     /// Attention in double precision.
@@ -80,9 +123,11 @@ impl Rows {
     }
 }
 
+/// `rows` on the device, and after them rows of padding up to `padded` rows. Padding
+/// holds large numbers: whatever a model leaves there must not reach the rows beside it.
 fn upload(backend: &Arc<CudaBackend>, rows: &[f32], padded: usize) -> Result<VmmAllocation> {
     let mut bits: Vec<u16> = rows.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
-    bits.resize(padded * ROW, 0);
+    bits.resize(padded * ROW, bf16::from_f32(40.0).to_bits());
     let held = VmmAllocation::alloc(backend, bits.len() * 2)?;
     held.copy_from_host_async(0, bytemuck::cast_slice(&bits), backend.compute_stream())?;
     Ok(held)
@@ -112,6 +157,34 @@ fn one_rank(backend: &Arc<CudaBackend>, rows: &Rows) -> Result<Vec<f32>> {
         )?;
     }
     download(backend, &out, n)
+}
+
+/// INT8 attention of the first `queries` rows of `rows` over its first `keys` keys, as a
+/// rank of Ring runs it, with the last `padding` of the queries as padding: the row
+/// statistic laid out `[head][row]`, and the output, which held ones.
+fn partial(
+    backend: &Arc<CudaBackend>,
+    rows: &Rows,
+    queries: usize,
+    padding: usize,
+    keys: usize,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    backend.bind_thread();
+    let held = |all: &[f32], count: usize| upload(backend, &all[..count * ROW], count);
+    let (q, k, v) = (held(&rows.q, queries)?, held(&rows.k, keys)?, held(&rows.v, keys)?);
+    let out = upload(backend, &vec![1.0; queries * ROW], queries)?;
+    let statistic = VmmAllocation::alloc(backend, HEADS * queries * 4)?;
+    let (scratch, capacity) = backend.workspace_ptr_and_cap();
+    unsafe {
+        dk_set_attention_workspace(scratch, capacity);
+        exchange_ck_int8_attn_bf16(
+            q.as_ptr(), queries * ROW, ROW, k.as_ptr(), keys * ROW, ROW, v.as_ptr(), keys * ROW,
+            ROW, out.as_mut_ptr(), queries * ROW, ROW, statistic.as_mut_ptr().cast(), 1,
+            queries - padding, queries, keys, HEADS, HEADS, WIDTH, backend.compute_stream(),
+        )?;
+    }
+    let out = download(backend, &out, queries)?;
+    Ok((statistic.download_vec::<f32>(0, HEADS * queries)?, out))
 }
 
 /// How the ranks of a test reach each other.
@@ -169,7 +242,10 @@ fn divided_over(
         rank.finish();
         Ok(mine)
     };
-    let results = run_sequence_ranks(&clique, config, n, 1, backends[..ranks].iter(), run_rank)?;
+    let attention =
+        SequenceAttention { heads: HEADS, key_heads: HEADS, head_dim: WIDTH, local: &[] };
+    let lanes = backends[..ranks].iter();
+    let results = run_sequence_ranks(&clique, config, n, 1, attention, lanes, run_rank)?;
     let mut joined = settle_rank_pass(&clique, results, || ())?.concat();
     joined.truncate(n * ROW);
     Ok(joined)
@@ -225,15 +301,22 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
         let rounding = apart(&int8, &exact);
         assert!(rounding > 0.002 && rounding < 0.08, "INT8 on one rank is {rounding} from exact");
 
+        let named = |config| {
+            let step = AttentionStepContext::new(AttentionPrecisionPolicy::CkInt8, 0, 1);
+            let _installed = step.install();
+            divided(&backends, config, &rows)
+        };
+
         // Each rank of a head split runs whole attention for its heads over the keys
-        // one rank holds, in their order. INT8 rounds per head, so the result is that of
-        // one rank. The rows of padding are zero here, which leaves the query scales of
-        // the rows beside them as they were.
+        // one rank holds, in their order. INT8 rounds per head and padding takes no
+        // part, so the result is that of one rank.
         for heads in [2, 4] {
             let config = Usp2dConfig::new(heads, 1, false)?;
             let (split, report) = scheduled(REQUIRED, || divided(&backends, config, &rows))?;
             ran(&report, "ulysses");
             assert_eq!(split, int8, "{heads} ranks of whole heads, {tokens} tokens");
+            // A sample that names the method without a schedule gets the same.
+            assert_eq!(named(config)?, int8, "{heads} ranks, the method named without a schedule");
         }
 
         // Ring joins what each rank found over part of the keys. It rounds each part by
@@ -251,6 +334,7 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
             // The exact exchange of the same ranks is nearer still: INT8 ran.
             let bf16 = divided(&backends, config, &rows)?;
             assert!(apart(&bf16, &exact) < 0.5 * from_exact, "{heads} by {ring} ranks");
+            assert_eq!(named(config)?, split, "{heads} by {ring} ranks, the method named without a schedule");
             // Ranks without peer access pass keys and values through host memory and
             // attend over the same rows.
             if heads == 1 {
@@ -259,8 +343,37 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
                 let (int8, report) = scheduled(REQUIRED, || through(&rows))?;
                 ran(&report, "ring");
                 assert_eq!(int8, split, "{ring} ranks through host memory, INT8");
+                // Keys and values sent as FP8 arrive the same either way.
+                let packed = Usp2dConfig::new(1, ring, true)?;
+                let direct = divided(&backends, packed, &rows)?;
+                assert_ne!(direct, bf16, "FP8 transfers left the result as it was");
+                let hosted = divided_over(Link::Host, &backends, packed, &rows)?;
+                assert_eq!(hosted, direct, "{ring} ranks through host memory, FP8 transfers");
             }
         }
+    }
+
+    // Ring weighs what a rank found over part of the keys by the sum of that part's
+    // weights, taken before they are rounded to UINT8: the log of it is within 0.01 of
+    // the exact one here, where a sum of rounded weights loses the tail beside the large
+    // weight and is 0.06 to 0.08 below. 1100 keys are eight full tiles and part of a
+    // ninth, 600 are tiles of the other size. Rows of padding take no part and are set
+    // to zero.
+    for keys in [1100, 600] {
+        let rows = Rows::long_tail(keys);
+        let (queries, padding) = (130, 2);
+        let (statistic, out) = partial(&backends[0], &rows, queries, padding, keys)?;
+        let exact = rows.statistic(queries - padding, keys);
+        for head in 0..HEADS {
+            let found = &statistic[head * queries..][..queries];
+            for row in 0..queries - padding {
+                let (found, exact) = (found[row], exact[head * (queries - padding) + row]);
+                assert!((found - exact).abs() < 0.03, "{keys} keys, head {head}, row {row}: {found}, exact {exact}");
+            }
+            assert_eq!(found[queries - padding..], [0.0; 2], "{keys} keys, head {head}");
+        }
+        assert!(out[(queries - padding) * ROW..].iter().all(|&x| x == 0.0), "{keys} keys");
+        assert!(out[..(queries - padding) * ROW].iter().any(|&x| x != 1.0));
     }
 
     // A sequence below the length INT8 attention starts at: a preferred method gives way

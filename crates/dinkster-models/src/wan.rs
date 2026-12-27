@@ -1111,6 +1111,10 @@ impl WanEngine {
         self.num_heads
     }
 
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
     /// Attention heads a sequence split divides among ranks, or `None` when the
     /// checkpoint has modules a split cannot run.
     pub fn sequence_heads(&self) -> Option<usize> {

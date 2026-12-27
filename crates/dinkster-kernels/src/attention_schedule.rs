@@ -61,8 +61,7 @@ struct Dispatch {
 /// What the sequence exchange of one pass runs in each block, settled before a rank starts.
 #[derive(Debug)]
 pub struct ExchangePlan {
-    name: &'static str,
-    /// Exact attention, or a method the exchange has a kernel for.
+    /// By block: exact attention, or a method every rank runs inside the exchange.
     methods: Vec<Method>,
 }
 
@@ -80,6 +79,77 @@ pub enum ExchangeAttention {
     /// sample's one method as a call outside an exchange does.
     Exact,
     CkInt8,
+}
+
+/// One attention call of every block of a sequence-split pass, as one rank makes it:
+/// the exchange's own, or a call the rank makes by itself with its share of the sequence
+/// as queries. `for_exchange` settles a pass from these before a rank starts.
+#[derive(Clone, Copy, Debug)]
+pub struct PassAttention {
+    /// `AttentionSite::Exchange` for the exchange's own call.
+    pub site: AttentionSite,
+    pub rank: usize,
+    /// Ring's call, over part of a row's keys.
+    pub partial: bool,
+    /// The most rows of queries and of keys one call is given.
+    pub queries: usize,
+    pub keys: usize,
+    pub heads: usize,
+    pub key_heads: usize,
+    pub head_dim: usize,
+    /// Bytes of attention workspace on the rank's device.
+    pub scratch: usize,
+}
+
+impl PassAttention {
+    /// Why this call cannot run `method`, one of those `exchange_runs`. `tokens` is the
+    /// length of the whole sequence, which decides for the exchange: a rank's share of
+    /// it is not a shorter attention. A call a rank makes by itself is held to what the
+    /// same call is held to outside a split.
+    fn declines(&self, method: Method, tokens: usize) -> Option<&'static str> {
+        debug_assert!(exchange_runs(method));
+        let own = self.site == AttentionSite::Exchange;
+        let kernels = super::active_kernel_vtable();
+        let supported = match self.partial {
+            true => kernels.dk_ck_int8_partial_attn_bf16.is_some(),
+            false => kernels.supports_ck_int8_sdpa,
+        };
+        let (heads, key_heads) = (self.heads, self.key_heads);
+        let fits = |scratch: fn(usize, usize, usize, usize, usize, usize) -> usize| {
+            scratch(1, heads / key_heads, self.queries, 1, self.keys, self.head_dim)
+                <= self.scratch
+        };
+        if (own && tokens < 128) || (!own && self.queries.min(self.keys) < 128) {
+            Some("Sequence is below the quantized attention threshold")
+        } else if key_heads == 0
+            || heads % key_heads != 0
+            || !matches!(self.head_dim, 64 | 128 | 256)
+        {
+            Some("Requested kernel declined this attention layout")
+        } else if !supported
+            || !fits(match self.partial {
+                true => ck_int8_partial_scratch_bytes,
+                false => super::ck_int8_sdpa_scratch_bytes,
+            })
+        {
+            Some("Requested kernel unavailable for this device, shape or managed workspace")
+        } else {
+            None
+        }
+    }
+}
+
+/// Scratch of `dk_ck_int8_partial_attn_bf16`: that of the whole-attention call and one
+/// float for each query row.
+pub fn ck_int8_partial_scratch_bytes(
+    b: usize,
+    hq: usize,
+    lq: usize,
+    hkv: usize,
+    lk: usize,
+    head_dim: usize,
+) -> usize {
+    super::ck_int8_sdpa_scratch_bytes(b, hq, lq, hkv, lk, head_dim) + ((b * hq * lq * 4 + 255) & !255)
 }
 
 /// One sampling call, shared by its rank threads. Intervals are half-open in
@@ -180,24 +250,22 @@ impl AttentionSchedule {
         actual: &'static str,
         reason: Option<&'static str>,
     ) {
-        self.record_at(ctx.step_idx, block, ctx.site, requested, actual, None, reason);
+        self.record_kernel(ctx, block, requested, actual, None, reason);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_at(
+    fn record_kernel(
         &self,
-        step: usize,
+        ctx: &AttentionStepContext,
         block: usize,
-        site: AttentionSite,
         requested: Method,
         actual: &'static str,
         kernel: Option<&'static str>,
         reason: Option<&'static str>,
     ) {
         self.dispatches.lock().unwrap().insert(Dispatch {
-            step,
+            step: ctx.step_idx,
             block,
-            site,
+            site: ctx.site,
             requested: requested.as_str(),
             actual,
             kernel,
@@ -207,19 +275,33 @@ impl AttentionSchedule {
 }
 
 impl AttentionStepContext {
-    /// Check the whole logical pass before any rank enters a collective. An exchange
-    /// runs attention kernels of its own on shares of the heads and tokens, so only a
-    /// method it has a kernel for (`exchange_runs`) can run in it. Any other required
-    /// method anywhere in the pass refuses it before a block is recorded, so the report
-    /// never lists blocks of a pass that did not run; a preferred one is reported as
-    /// replaced by exact attention. A block whose method the exchange can run is
-    /// reported by the ranks that run it, through `exchange_attention`.
+    /// Settle the whole logical pass before any rank starts. `calls` are the attention
+    /// calls every block of it makes on every rank.
+    ///
+    /// An exchange runs attention kernels of its own on shares of the heads and tokens,
+    /// so only a method it has a kernel for (`exchange_runs`) can run in it. Under a
+    /// schedule every block is reported here: such a method as run inside the exchange,
+    /// or as replaced by exact attention with the reason when a rank cannot run it; any
+    /// other method as replaced. A required method that would be replaced anywhere in the
+    /// pass, in the exchange or in a call a rank makes by itself, refuses the pass before
+    /// a block is recorded, so the report never lists blocks of a pass that did not run.
+    ///
+    /// Without a schedule nothing is reported, and the exchange follows the sample's one
+    /// method where every rank can run it. Where one cannot, Ring runs exact attention
+    /// and a whole-head call is dispatched as a call outside an exchange is.
     pub fn for_exchange(
         mut self,
         blocks: usize,
         tokens: usize,
         actual: &'static str,
+        calls: &[PassAttention],
     ) -> Result<Self> {
+        let declined = |method: Method, own: bool| {
+            calls
+                .iter()
+                .filter(|call| !own || call.site == AttentionSite::Exchange)
+                .find_map(|call| call.declines(method, tokens).map(|reason| (call, reason)))
+        };
         if let Some(plan) = &self.schedule {
             let requested: Vec<Method> = (0..blocks)
                 .map(|block| plan.select(&self, block, tokens).policy)
@@ -234,119 +316,100 @@ impl AttentionStepContext {
                     block
                 );
             }
-            for (block, requested) in requested.iter().enumerate() {
-                if !exchange_runs(*requested) {
-                    let reason = replaced(requested)
-                        .then_some("Sequence exchange requires its own attention kernel");
-                    plan.record(&self, block, *requested, actual, reason);
+            // A call a rank makes by itself asks for the block's dense method, which is
+            // the exchange's wherever a required schedule got this far.
+            let asked = requested.iter().position(|method| exchange_runs(*method));
+            if let Some(block) = asked.filter(|_| plan.require) {
+                if let Some((call, reason)) = declined(requested[block], false) {
+                    bail!(
+                        "Required {} unavailable in {actual} at step {}, block {block} for the \
+                         {:?} attention of rank {}, {}x{} of {tokens} tokens, width {}, \
+                         scratch {}: {reason}",
+                        requested[block].as_str(),
+                        self.step_idx,
+                        call.site,
+                        call.rank,
+                        call.queries,
+                        call.keys,
+                        call.head_dim,
+                        call.scratch
+                    );
                 }
             }
-            let exact = |method| if exchange_runs(method) { method } else { Method::AutoExact };
-            let methods = requested.into_iter().map(exact).collect();
-            self.exchange = Some(Arc::new(ExchangePlan { name: actual, methods }));
+            let mut methods = vec![Method::AutoExact; blocks];
+            for (block, requested) in requested.into_iter().enumerate() {
+                if !exchange_runs(requested) {
+                    let reason = replaced(&requested)
+                        .then_some("Sequence exchange requires its own attention kernel");
+                    plan.record(&self, block, requested, actual, reason);
+                } else if let Some((_, reason)) = declined(requested, true) {
+                    plan.record(&self, block, requested, actual, Some(reason));
+                } else {
+                    let kernel = Some(requested.as_str());
+                    plan.record_kernel(&self, block, requested, actual, kernel, None);
+                    methods[block] = requested;
+                }
+            }
+            self.exchange = Some(Arc::new(ExchangePlan { methods }));
             self.site = AttentionSite::Exchange;
             self.policy = Method::AutoExact;
             self.options = AttentionOptions::from_policy(self.policy);
+        } else {
+            let options = self.effective_options();
+            let kept_dense = self.is_step_in_active_window();
+            // The sample's own least length for a quantized method, where it sets one.
+            let long_enough = tokens >= options.min_tokens as usize;
+            let methods = (0..blocks)
+                .map(|block| {
+                    match kept_dense && block < 64 && (options.dense_blocks_mask >> block) & 1 != 0 {
+                        true => self.resolve_fallback_policy(),
+                        false => self.resolve_effective_policy(),
+                    }
+                })
+                .map(|method| {
+                    match long_enough && exchange_runs(method) && declined(method, true).is_none() {
+                        true => method,
+                        false => Method::AutoExact,
+                    }
+                })
+                .collect();
+            self.exchange = Some(Arc::new(ExchangePlan { methods }));
         }
         Ok(self)
     }
 }
 
-/// Choose what this rank runs for the exchange of the block it is in, and report it
-/// when a schedule is set. `partial` is Ring, each of whose calls covers part of a
-/// row's keys. `tokens` is the length of the whole sequence; `queries` and `keys` are
-/// the most rows one call of the exchange is given.
-///
-/// Under a schedule the choice was narrowed by `for_exchange`. A preferred method this
-/// rank cannot run (device, layout, scratch) is reported as replaced by exact attention
-/// with the reason; a required one fails here. Without a schedule there is no report:
-/// Ring then follows the sample's one method where it can, as a whole-head call does by
-/// itself.
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn exchange_attention(
-    partial: bool,
-    is_causal: bool,
-    tokens: usize,
-    queries: usize,
-    keys: usize,
-    hq: usize,
-    hkv: usize,
-    head_dim: usize,
-) -> Result<ExchangeAttention> {
+/// What this rank runs for the exchange of the block it is in, as `for_exchange`
+/// settled it for the pass.
+pub fn exchange_attention() -> Result<ExchangeAttention> {
     let ctx = super::current_attention_step_context();
-    let block = super::current_attention_block_index();
-    let scheduled = ctx
-        .exchange
-        .as_ref()
-        .zip(ctx.schedule.as_ref())
-        .zip(block)
-        .filter(|_| ctx.site == AttentionSite::Exchange);
-    let requested = match scheduled {
-        Some(((exchange, _), block)) => {
-            exchange.methods.get(block).copied().unwrap_or(Method::AutoExact)
-        }
-        None if partial && ctx.schedule.is_none() => {
-            let dense = ctx.effective_options().dense_blocks_mask;
-            let kept_dense = block.is_some_and(|block| block < 64 && (dense >> block) & 1 != 0);
-            match kept_dense && ctx.is_step_in_active_window() {
-                true => ctx.resolve_fallback_policy(),
-                false => ctx.resolve_effective_policy(),
-            }
-        }
-        None => Method::AutoExact,
-    };
-    if requested != Method::CkInt8 {
+    let Some(plan) = ctx.exchange.as_ref() else {
         return Ok(ExchangeAttention::Exact);
-    }
-    let kernels = super::active_kernel_vtable();
-    let supported = match partial {
-        true => kernels.dk_ck_int8_partial_attn_bf16.is_some(),
-        false => kernels.supports_ck_int8_sdpa,
     };
-    let (mut scratch, mut capacity) = (std::ptr::null_mut(), 0);
-    super::dk_get_attention_workspace(&mut scratch, &mut capacity);
-    // The length that decides is the whole sequence's: a rank's share of it is not a
-    // shorter attention.
-    let unavailable = if tokens < 128 {
-        Some("Sequence is below the quantized attention threshold")
-    } else if is_causal || hkv == 0 || hq % hkv != 0 || !matches!(head_dim, 64 | 128 | 256) {
-        Some("Requested kernel declined this attention layout")
-    } else if !supported
-        || scratch.is_null()
-        || super::ck_int8_sdpa_scratch_bytes(1, hq / hkv, queries, 1, keys, head_dim) > capacity
-    {
-        Some("Requested kernel unavailable for this device, shape or managed workspace")
-    } else {
-        None
+    let block = super::current_attention_block_index();
+    let method = match block.and_then(|block| plan.methods.get(block)) {
+        Some(method) => *method,
+        // Outside the blocks the pass was settled for, only a pass that is one method
+        // throughout says what to run.
+        None => match plan.methods.split_first() {
+            Some((first, rest)) if rest.iter().all(|method| method == first) => *first,
+            Some(_) => bail!("A sequence exchange ran in block {block:?}, outside the pass's blocks"),
+            None => Method::AutoExact,
+        },
     };
-    let Some(((exchange, plan), block)) = scheduled else {
-        return Ok(match unavailable {
-            Some(_) => ExchangeAttention::Exact,
-            None => ExchangeAttention::CkInt8,
-        });
-    };
-    if let Some(reason) = unavailable.filter(|_| plan.require) {
-        bail!(
-            "Required {} unavailable in {} at step {}, block {block} for {queries}x{keys} \
-             of {tokens} tokens, width {head_dim}, scratch {capacity}: {reason}",
-            requested.as_str(),
-            exchange.name,
-            ctx.step_idx
-        );
-    }
-    let kernel = unavailable.is_none().then_some(requested.as_str());
-    let site = AttentionSite::SelfAttention;
-    plan.record_at(ctx.step_idx, block, site, requested, exchange.name, kernel, unavailable);
-    Ok(match unavailable {
-        Some(_) => ExchangeAttention::Exact,
-        None => ExchangeAttention::CkInt8,
+    Ok(match method {
+        Method::CkInt8 => ExchangeAttention::CkInt8,
+        _ => ExchangeAttention::Exact,
     })
 }
 
-/// Run the INT8 attention `exchange_attention` chose, on BF16 rows. With `lse` null it
-/// is a whole attention. Otherwise the output is normalized over the keys given and
-/// `lse` takes `b * hq * sq` floats laid out `[batch][head][row]`: the natural log of
-/// each row's sum of exp of its scaled scores, which Ring combines partial results by.
+/// Run the INT8 attention `exchange_attention` chose, on BF16 rows: `sq` rows of queries
+/// that are not padding, so padding takes no part in the quantization. With `lse` null
+/// it is a whole attention, and rows of the output after `sq` are left as they were.
+/// Otherwise the output is normalized over the keys given and `lse` takes
+/// `b * hq * rows` floats laid out `[batch][head][row]`: the natural log of each row's
+/// sum of exp of its scaled scores, which Ring combines partial results by. Rows from
+/// `sq` to `rows` are padding, and get a zero output and a zero statistic.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn exchange_ck_int8_attn_bf16(
     q: *const c_void,
@@ -364,6 +427,7 @@ pub unsafe fn exchange_ck_int8_attn_bf16(
     lse: *mut f32,
     b: usize,
     sq: usize,
+    rows: usize,
     skv: usize,
     hq: usize,
     hkv: usize,
@@ -389,7 +453,7 @@ pub unsafe fn exchange_ck_int8_attn_bf16(
     super::trace::note("dk_ck_int8_partial_attn_bf16");
     let ratio = hq / hkv;
     let needs = |batch, key_heads| {
-        super::ck_int8_sdpa_scratch_bytes(batch, key_heads * ratio, sq, key_heads, skv, head_dim)
+        ck_int8_partial_scratch_bytes(batch, key_heads * ratio, sq, key_heads, skv, head_dim)
     };
     // The whole call when the scratch holds it, else a batch at a time with as many
     // key heads as fit.
@@ -424,10 +488,11 @@ pub unsafe fn exchange_ck_int8_attn_bf16(
                 out.byte_add(at(o_stride_b, query_head)),
                 o_stride_b as i64,
                 o_stride_s as i64,
-                lse.add((bi * hq + query_head) * sq),
+                lse.add((bi * hq + query_head) * rows),
                 scratch.cast(),
                 batch as i32,
                 sq as i32,
+                rows as i32,
                 skv as i32,
                 (heads * ratio) as i32,
                 heads as i32,
@@ -501,37 +566,60 @@ mod tests {
         );
 
         // Only self-attention participates in the exchange, which keeps a method it has
-        // a kernel for. A rank that cannot run it says so, and a required one fails
-        // there. The rank still runs text locally.
+        // a kernel for. Every block of the pass is settled before a rank starts: where a
+        // rank cannot run the method, as on this backend, a preferred one is reported
+        // replaced and a required one refuses the pass. The rank still runs text locally.
+        let own = |partial| PassAttention {
+            site: AttentionSite::Exchange,
+            rank: 0,
+            partial,
+            queries: 512,
+            keys: 512,
+            heads: 1,
+            key_heads: 1,
+            head_dim: 128,
+            scratch: usize::MAX,
+        };
         let split = Arc::new(AttentionSchedule::parse(r#"{"dense":"ck_int8"}"#)?);
         let mut rank = AttentionStepContext::new(Method::AutoExact, 0, 1);
         rank.schedule = Some(split.clone());
-        let mut rank = rank.for_exchange(3, 512, "ulysses")?;
-        assert_eq!(split.report()?, "[]");
-        let choose = |ctx: &AttentionStepContext, partial| {
-            let _step = ctx.clone().install();
-            unsafe { exchange_attention(partial, false, 512, 512, 512, 1, 1, 128) }
-        };
-        assert_eq!(choose(&rank, false)?, ExchangeAttention::Exact);
+        let mut rank = rank.for_exchange(3, 512, "ulysses", &[own(false)])?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&split.report()?)?;
+        assert_eq!(rows.len(), 3);
+        for (block, row) in rows.iter().enumerate() {
+            assert_eq!(row["block"], block);
+            assert_eq!(row["site"], "self");
+            assert_eq!(row["requested"], "ck_int8");
+            assert_eq!(row["actual"], "ulysses");
+            assert!(row["reason"].is_string() && row.get("kernel").is_none());
+        }
+        {
+            let _step = rank.clone().install();
+            assert_eq!(exchange_attention()?, ExchangeAttention::Exact);
+        }
         run(rank.clone())?;
         rank.site = AttentionSite::TextCross;
         run(rank)?;
         let rows: Vec<serde_json::Value> = serde_json::from_str(&split.report()?)?;
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["site"], "self");
-        assert_eq!(rows[0]["requested"], "ck_int8");
-        assert_eq!(rows[0]["actual"], "ulysses");
-        assert!(rows[0]["reason"].is_string() && rows[0].get("kernel").is_none());
-        assert_eq!(rows[1]["site"], "text_cross");
-        assert_eq!(rows[1]["requested"], "ck_int8");
-        assert!(rows[1]["reason"].is_string());
+        assert_eq!(rows.len(), 4);
+        let text = rows.iter().find(|row| row["site"] == "text_cross").unwrap();
+        assert_eq!(text["requested"], "ck_int8");
+        assert!(text["reason"].is_string());
 
         let required =
             Arc::new(AttentionSchedule::parse(r#"{"dense":"ck_int8","require":true}"#)?);
-        let mut rank = AttentionStepContext::new(Method::AutoExact, 0, 1);
-        rank.schedule = Some(required.clone());
-        let refused = choose(&rank.for_exchange(3, 512, "ring")?, true).unwrap_err().to_string();
-        assert!(refused.contains("Required ck_int8 unavailable in ring at step 0, block 2"), "{refused}");
+        let pass = |calls: &[PassAttention]| {
+            let mut rank = AttentionStepContext::new(Method::AutoExact, 0, 1);
+            rank.schedule = Some(required.clone());
+            rank.for_exchange(3, 512, "ring", calls).map(drop)
+        };
+        let refused = pass(&[own(true)]).unwrap_err().to_string();
+        assert!(refused.contains("Required ck_int8 unavailable in ring at step 0, block 0"), "{refused}");
+        // A call a rank makes by itself refuses the pass as the exchange's own does.
+        let text = PassAttention { site: AttentionSite::TextCross, keys: 7, ..own(false) };
+        let refused = pass(&[text]).unwrap_err().to_string();
+        assert!(refused.contains("for the TextCross attention of rank 0, 512x7"), "{refused}");
+        assert!(refused.contains("below the quantized attention threshold"), "{refused}");
         assert_eq!(required.report()?, "[]");
 
         let plan = Arc::new(AttentionSchedule::parse(
@@ -597,7 +685,7 @@ mod tests {
             let pass = |step| {
                 let mut ctx = AttentionStepContext::new(Method::AutoExact, step, 2);
                 ctx.schedule = Some(plan.clone());
-                ctx.for_exchange(4, 1024, exchange)
+                ctx.for_exchange(4, 1024, exchange, &[])
             };
             pass(0)?;
             let first_step = plan.report()?;

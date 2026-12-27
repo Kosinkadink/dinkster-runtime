@@ -140,45 +140,61 @@ fn a_prediction_divided_among_ranks_is_the_prediction_of_one() -> Result<()> {
     ranks[0].backend().bind_thread();
     let exact =
         ranks[0].forward_raw_host_f32(&latent(long), long, &timestep, &cond, (0., 0.), None)?;
-    let mut under = |required: bool, config: Option<Usp2dConfig>| -> Result<_> {
+    let schedule = |required: bool| {
         let schedule = format!(r#"{{"dense": "ck_int8", "require": {required}}}"#);
-        let schedule = std::sync::Arc::new(AttentionSchedule::parse(&schedule)?);
+        AttentionSchedule::parse(&schedule).map(std::sync::Arc::new)
+    };
+    let mut under = |schedule: &std::sync::Arc<AttentionSchedule>, config: Option<Usp2dConfig>| {
         let mut context = AttentionStepContext::new(AttentionPrecisionPolicy::AutoExact, 1, 4);
         context.schedule = Some(schedule.clone());
         let _installed = context.install();
         let input = latent(long);
-        let out = match config {
-            Some(config) => run(&mut ranks[..config.world_size()], config, long)?,
+        match config {
+            Some(config) => run(&mut ranks[..config.world_size()], config, long),
             None => {
                 ranks[0].backend().bind_thread();
-                ranks[0].forward_raw_host_f32(&input, long, &timestep, &cond, (0., 0.), None)?
+                ranks[0].forward_raw_host_f32(&input, long, &timestep, &cond, (0., 0.), None)
             }
-        };
+        }
+    };
+    // What ran for each block's attention over the video, and the kernel inside a split.
+    let ran = |schedule: &AttentionSchedule| -> Result<Vec<_>> {
         let rows: Vec<serde_json::Value> = serde_json::from_str(&schedule.report()?)?;
-        let ran: Vec<_> = rows
+        Ok(rows
             .iter()
             .filter(|row| row["site"] == "self")
             .map(|row| [&row["actual"], &row["kernel"]].map(|field| field.as_str().map(str::to_owned)))
-            .collect();
-        Ok((out, ran))
+            .collect())
     };
     let named = |actual: &str, kernel: Option<&str>| {
         vec![[Some(actual.to_owned()), kernel.map(str::to_owned)]; 3]
     };
-    let (int8, ran) = under(false, None)?;
-    assert_eq!(ran, named("ck_int8", None));
+    let preferred = schedule(false)?;
+    let int8 = under(&preferred, None)?;
+    assert_eq!(ran(&preferred)?, named("ck_int8", None));
     assert_ne!(int8, exact, "INT8 attention left the prediction as it was");
-    let (heads, ran) = under(false, Some(Usp2dConfig::new(2, 1, false)?))?;
-    assert_eq!(ran, named("ulysses", Some("ck_int8")));
+    let preferred = schedule(false)?;
+    let heads = under(&preferred, Some(Usp2dConfig::new(2, 1, false)?))?;
+    assert_eq!(ran(&preferred)?, named("ulysses", Some("ck_int8")));
     assert_eq!(heads, int8, "INT8 attention over whole heads");
-    let (ring, ran) = under(false, Some(Usp2dConfig::new(1, 2, false)?))?;
-    assert_eq!(ran, named("ring", Some("ck_int8")));
+    let preferred = schedule(false)?;
+    let ring = under(&preferred, Some(Usp2dConfig::new(1, 2, false)?))?;
+    assert_eq!(ran(&preferred)?, named("ring", Some("ck_int8")));
     assert_ne!(ring, int8);
     assert!(difference(&ring, &int8) < 0.03, "INT8 attention in Ring: {}", difference(&ring, &int8));
-    // Required INT8 cannot run for the text, so the pass ends there on one rank and many.
-    for config in [None, Some(Usp2dConfig::new(1, 2, false)?)] {
-        let refused = under(true, config).unwrap_err().to_string();
-        assert!(refused.contains("Required ck_int8 unavailable"), "{refused}");
+    // Required INT8 cannot run for the text. One rank learns it at the text of the first
+    // block, after that block's attention over the video. A split settles every block
+    // and rank before one starts, so it refuses with nothing run and nothing reported.
+    let required = schedule(true)?;
+    let refused = under(&required, None).unwrap_err().to_string();
+    assert!(refused.contains("Required ck_int8 unavailable"), "{refused}");
+    assert_eq!(ran(&required)?.len(), 1);
+    for config in [Usp2dConfig::new(1, 2, false)?, Usp2dConfig::new(2, 1, false)?] {
+        let required = schedule(true)?;
+        let refused = under(&required, Some(config)).unwrap_err().to_string();
+        assert!(refused.contains("Required ck_int8 unavailable in"), "{refused}");
+        assert!(refused.contains("for the TextCross attention of rank 0"), "{refused}");
+        assert_eq!(required.report()?, "[]");
     }
 
     std::fs::remove_file(path)?;

@@ -40,7 +40,8 @@ use dinkster_kernels::{
     dk_ulysses_scatter_heads_to_seq_p2p_bf16, dk_ulysses_scatter_heads_to_seq_p2p_fp8_checked,
     dk_ulysses_scatter_seq_to_heads_p2p_bf16, dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked,
     exchange_attention, exchange_ck_int8_attn_bf16, flash_attn_bf16_lse_strided_out_checked,
-    flash_attn_bf16_strided_out_checked, p2p_fp8_packed_bytes, ExchangeAttention,
+    flash_attn_bf16_strided_out_checked, p2p_fp8_packed_bytes, AttentionSite, ExchangeAttention,
+    PassAttention,
 };
 use dinkster_safetensors::SafetensorsFile;
 use std::ffi::c_void;
@@ -1451,13 +1452,15 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
         );
     }
 
-    // What the schedule asks of this block's exchange, where the exchange can run it.
-    // A rank that must refuse does so before it queues a kernel that waits for a peer.
-    let kernel = exchange_attention(
-        r_deg > 1, is_causal, uc.s_global, s_ring, s_ring, hq_local, hkv_local, head_dim,
-    )?;
+    // What the pass was settled to run in this block's exchange.
+    let kernel = exchange_attention()?;
+    if is_causal && kernel != ExchangeAttention::Exact {
+        bail!("A sequence-split pass was settled to run {kernel:?} in a causal exchange");
+    }
 
     let ring_idx = uc.rank / u_deg;
+    // The rows of this rank's queries that are not padding, which ends the sequence.
+    let q_valid = uc.s_global.saturating_sub(ring_idx * s_ring).min(s_ring);
     let u_idx = uc.rank % u_deg;
     let stream = uc.lane_backend.compute_stream();
     let dma_stream = uc.lane_backend.dma_stream();
@@ -1625,28 +1628,37 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
         let skv_valid = uc.s_global.min(s_ring).max(1);
         let (keys, values) = (uc.peer_region(uc.rank, 1), uc.peer_region(uc.rank, 2));
         match kernel {
-            ExchangeAttention::CkInt8 => exchange_ck_int8_attn_bf16(
-                q_ring_ptr,
-                q_ring_stride_b,
-                q_ring_stride_s,
-                keys,
-                s_ring * dkv_local,
-                dkv_local,
-                values,
-                s_ring * dkv_local,
-                dkv_local,
-                ring_final_dst,
-                ring_final_stride_b,
-                ring_final_stride_s,
-                std::ptr::null_mut(),
-                b,
-                s_ring,
-                skv_valid,
-                hq_local,
-                hkv_local,
-                head_dim,
-                stream,
-            )?,
+            ExchangeAttention::CkInt8 => {
+                exchange_ck_int8_attn_bf16(
+                    q_ring_ptr,
+                    q_ring_stride_b,
+                    q_ring_stride_s,
+                    keys,
+                    s_ring * dkv_local,
+                    dkv_local,
+                    values,
+                    s_ring * dkv_local,
+                    dkv_local,
+                    ring_final_dst,
+                    ring_final_stride_b,
+                    ring_final_stride_s,
+                    std::ptr::null_mut(),
+                    b,
+                    q_valid,
+                    q_valid,
+                    skv_valid,
+                    hq_local,
+                    hkv_local,
+                    head_dim,
+                    stream,
+                )?;
+                // Padding was left out of the attention; its rows of the output go on
+                // through the model and must hold numbers.
+                for (bi, row) in (0..b).flat_map(|bi| (q_valid..s_ring).map(move |row| (bi, row))) {
+                    let at = (bi * ring_final_stride_b + row * ring_final_stride_s) * 2;
+                    dinkster_hal::memset_async(ring_final_dst.byte_add(at), 0, dq_local * 2, stream)?;
+                }
+            }
             ExchangeAttention::Exact => flash_attn_bf16_strided_out_checked(
                 q_ring_ptr,
                 q_ring_stride_b,
@@ -1811,6 +1823,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         dq_local,
                         uc.step_lse_f32,
                         b,
+                        q_valid,
                         s_ring,
                         skv_valid,
                         hq_local,
@@ -2146,6 +2159,53 @@ impl<'a> SequenceRank<'a> {
     }
 }
 
+/// The attention every block of a sequence-split pass runs: the exchange over the whole
+/// sequence, and the calls each rank makes by itself with its tokens as queries.
+#[derive(Clone, Copy, Debug)]
+pub struct SequenceAttention<'a> {
+    pub heads: usize,
+    pub key_heads: usize,
+    pub head_dim: usize,
+    /// The site and the number of keys of each call a rank makes by itself, as Wan's
+    /// over its text and image.
+    pub local: &'a [(AttentionSite, usize)],
+}
+
+impl SequenceAttention<'_> {
+    /// The calls of one block on every rank of `clique`, for
+    /// `AttentionStepContext::for_exchange`.
+    fn calls(&self, clique: &MultiGpuCommClique, config: Usp2dConfig, tokens: usize) -> Vec<PassAttention> {
+        let (_, local, ring) = config.partition_seq(tokens);
+        let heads_of = |all: usize| all / config.ulysses_degree;
+        (0..clique.world_size())
+            .flat_map(|rank| {
+                let scratch = clique.backend(rank).workspace_ptr_and_cap().1;
+                let call = PassAttention {
+                    site: AttentionSite::Exchange,
+                    rank,
+                    partial: config.ring_degree > 1,
+                    queries: ring,
+                    keys: ring,
+                    heads: heads_of(self.heads),
+                    key_heads: heads_of(self.key_heads),
+                    head_dim: self.head_dim,
+                    scratch,
+                };
+                let alone = self.local.iter().map(move |&(site, keys)| PassAttention {
+                    site,
+                    partial: false,
+                    queries: local,
+                    keys,
+                    heads: self.heads,
+                    key_heads: self.key_heads,
+                    ..call
+                });
+                std::iter::once(call).chain(alone)
+            })
+            .collect()
+    }
+}
+
 /// Runs one sequence-split pass over `tokens` tokens and the model's `blocks` blocks:
 /// `run` once for each rank of `clique`, with that rank's lane, on a thread bound to the
 /// rank's device that carries the caller's cancellation probe and attention step. `run`
@@ -2154,10 +2214,11 @@ impl<'a> SequenceRank<'a> {
 /// The exchange runs attention kernels of its own on shares of the heads and tokens, so
 /// of the methods a schedule can ask for it runs only those it has a kernel for. Before
 /// any rank starts, `AttentionStepContext::for_exchange` settles the schedule for every
-/// block of the pass: another preferred method is reported as replaced by exact
-/// attention, another required one fails here. A method the exchange can run is chosen
-/// and reported by each rank in `exec_usp2d_attention_bf16_strided_out`. Attention a
-/// rank runs outside the exchange, as Wan's over its text and image, keeps the schedule.
+/// block of the pass from `attention`, the calls each block makes on each rank: what
+/// every rank runs inside the exchange and what the schedule reports for it, or the
+/// refusal of a required method that some rank could not run, in the exchange or in a
+/// call the rank makes by itself. Attention a rank runs outside the exchange, as Wan's
+/// over its text and image, keeps the schedule.
 ///
 /// Returns what each rank returned, in rank order, for `settle_rank_pass`.
 pub fn run_sequence_ranks<L: Send, T: Send>(
@@ -2165,13 +2226,15 @@ pub fn run_sequence_ranks<L: Send, T: Send>(
     config: Usp2dConfig,
     tokens: usize,
     blocks: usize,
+    attention: SequenceAttention<'_>,
     lanes: impl IntoIterator<Item = L>,
     run: impl Fn(SequenceRank<'_>, L) -> Result<T> + Sync,
 ) -> Result<Vec<Result<T>>> {
     let config = config.for_clique(clique);
     let exchange = if config.ring_degree > 1 { "ring" } else { "ulysses" };
+    let calls = attention.calls(clique, config, tokens);
     let attention_step =
-        crate::current_attention_step_context().for_exchange(blocks, tokens, exchange)?;
+        crate::current_attention_step_context().for_exchange(blocks, tokens, exchange, &calls)?;
     let rendezvous = RankRendezvous::new(clique.world_size());
     Ok(std::thread::scope(|s| {
         let (rendezvous, run) = (&rendezvous, &run);
