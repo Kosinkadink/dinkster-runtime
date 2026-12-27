@@ -19,7 +19,9 @@ and this bench fails.
 A checkpoint whose FP8 layers store no activation scale, as the `fp8_e4m3fn` files do,
 gets no sequence split: each device would round activations by the tokens it holds. For
 such a checkpoint every required sequence split has to be refused with that reason, and
-every preferred one has to run without a sequence split and equal one device.
+every preferred one has to run without a sequence split and equal one device. A runtime
+that runs the head split of such a checkpoint and reports that each GPU scales activations
+by its own tokens is held to `RING_COSINE` for that call, not to equality.
 
 Each call prints one JSON line: what the runtime reported it ran, what each rank maps on
 its device, what the host holds of the sampler's weights, and the time of the sample and
@@ -57,6 +59,8 @@ MODELS = ("minimax_h3", "flux1", "wan", "qwen_image")
 RING_COSINE = 0.5
 # What the runtime says of a checkpoint it gives no sequence split.
 ROUNDS_BY_SHARE = "FP8 layers round activations by the tokens a GPU holds"
+# What the runtime says of a head split it runs although each GPU rounds by its own tokens.
+SCALES_BY_SHARE = "scales this checkpoint's FP8 activations by the tokens it holds"
 
 
 class Timed:
@@ -241,6 +245,10 @@ def main() -> None:
                 said = [record.get("error", "")] + [p["reason"] for p in record["ran"]]
                 declined = any(ROUNDS_BY_SHARE in reason for reason in said)
                 record["sequence_split_declined"] = declined
+                # A reported head split may differ from one device and may equal it, on a
+                # device that multiplies FP8 layers at full precision.
+                noticed = any(SCALES_BY_SHARE in reason for reason in said)
+                record["rounds_by_share"] = noticed
                 if declined:
                     equal, expected = True, ran if out is not None else None
                 if out is None and declined:
@@ -258,7 +266,7 @@ def main() -> None:
                     record["max_abs_value"] = float(np.abs(y).max())
                     if not np.all(np.isfinite(out)):
                         failures.append(f"{name}: {label} is not finite")
-                    elif equal != record["equals_one_device"]:
+                    elif not noticed and equal != record["equals_one_device"]:
                         # Ring cannot give the bytes of one device unless it did not run.
                         differs = "differs from" if equal else "equals"
                         failures.append(f"{name}: {label} {differs} one device")
