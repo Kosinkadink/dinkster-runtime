@@ -2588,7 +2588,8 @@ impl WeightArena {
     }
 
     /// Reads every block a placement left to a pass, for whoever reads the resident parts
-    /// without one, and waits until the device holds them.
+    /// without one, and waits until the device holds them. The buffers the blocks were
+    /// read through are let go of before it returns.
     fn read_awaited_blocks(&mut self) -> Result<()> {
         if !self.awaits_blocks() {
             return Ok(());
@@ -3815,6 +3816,11 @@ impl WeightArena {
     pub(crate) fn begin_pass_on(&mut self, pass_backend: &Arc<CudaBackend>) -> Result<()> {
         if self.parked {
             bail!("cannot begin pass on a parked weight arena");
+        }
+        if dinkster_hal::multigpu::in_rank_pass() {
+            // The ranks meet in the first block this pass runs, and a rank lets go of no
+            // buffer after that, so the pass reads no block as it asks for it.
+            self.read_awaited_blocks()?;
         }
         self.pass_backend = if Arc::ptr_eq(pass_backend, &self.backend) {
             Weak::new()

@@ -592,19 +592,46 @@ impl RankRendezvous {
     }
 }
 
-/// Held by a rank thread for the length of its pass. Dropped before `finish`, by an early
-/// return or a panic, it marks the rank failed on the clique, which ends the waits of peers
-/// inside `dk_mgpu_system_barrier`, and on the rendezvous, which ends their waits on the host.
+thread_local! {
+    /// The `RankPassGuard`s this thread holds.
+    static RANK_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread runs a rank of a pass whose ranks wait for each other in kernels:
+/// it holds a `RankPassGuard`.
+///
+/// Such a thread must not give memory back to the driver between meeting its peers and
+/// the end of the pass. A peer queues its whole pass without waiting for this thread, and
+/// that can include a copy from or to this rank's device (`cuMemcpyPeerAsync`: Ring's key
+/// and value transfers, the gather of the ranks' results) behind a kernel that waits for
+/// work this thread has yet to queue. While such a copy is queued, `cudaHostUnregister`,
+/// `cudaFreeHost` and `cudaFree` on this rank's device wait for it, so the thread waits
+/// for the peer and the peer for the thread, and neither returns
+/// (`benches/driver_calls_during_spin.cu` measures the calls). So the ranks meet inside
+/// the first block their weight passes run, and a weight arena whose pass begins on such
+/// a thread reads the blocks a placement left to the pass, and lets go of the buffers it
+/// read them through, before it runs that block.
+pub fn in_rank_pass() -> bool {
+    RANK_PASSES.with(|held| held.get() > 0)
+}
+
+/// Held by a rank thread for the length of its pass, on that thread (`in_rank_pass`).
+/// Dropped before `finish`, by an early return or a panic, it marks the rank failed on the
+/// clique, which ends the waits of peers inside `dk_mgpu_system_barrier`, and on the
+/// rendezvous, which ends their waits on the host.
 pub struct RankPassGuard<'a> {
     clique: &'a MultiGpuCommClique,
     rendezvous: &'a RankRendezvous,
     rank: usize,
     finished: bool,
+    /// Made and dropped on the rank's thread, which it marks.
+    _on_the_ranks_thread: std::marker::PhantomData<*const ()>,
 }
 
 impl<'a> RankPassGuard<'a> {
     pub fn new(clique: &'a MultiGpuCommClique, rendezvous: &'a RankRendezvous, rank: usize) -> Self {
-        Self { clique, rendezvous, rank, finished: false }
+        RANK_PASSES.with(|held| held.set(held.get() + 1));
+        Self { clique, rendezvous, rank, finished: false, _on_the_ranks_thread: std::marker::PhantomData }
     }
 
     pub fn finish(mut self) {
@@ -614,6 +641,7 @@ impl<'a> RankPassGuard<'a> {
 
 impl Drop for RankPassGuard<'_> {
     fn drop(&mut self) {
+        RANK_PASSES.with(|held| held.set(held.get() - 1));
         if !self.finished {
             self.clique.mark_rank_failed(self.rank);
             self.rendezvous.fail();

@@ -7061,44 +7061,55 @@ impl MiniMaxH3Model {
                         ws_base,
                         &usp_scratch,
                     )?;
-                    rendezvous_ref.wait()?;
-
-                    unsafe {
-                        dk_mgpu_system_barrier(
-                            bar_seq,
-                            bar_ready,
-                            rank as i32,
-                            p as i32,
-                            stream,
-                        );
-                        if rank > 0 {
-                            dinkster_hal::d2d_copy_async(
-                                ctx_cur.ws.ptr_offset(wsl.off_h),
-                                clique.large_rank_ptr(rank) as *const c_void,
-                                slice_bytes,
+                    let ws_ptr_raw = &ctx_cur.ws as *const ManagedWorkspace;
+                    // The ranks meet at the first block the pass runs: beginning the pass can
+                    // bring the weights back to the device and read them, which lets go of
+                    // page-locked memory, and that call does not return while a peer's kernel
+                    // waits for this rank ahead of a copy between the devices.
+                    let meet = || -> Result<()> {
+                        rendezvous_ref.wait()?;
+                        unsafe {
+                            dk_mgpu_system_barrier(
+                                bar_seq,
+                                bar_ready,
+                                rank as i32,
+                                p as i32,
                                 stream,
-                            )?;
+                            );
+                            if rank > 0 {
+                                dinkster_hal::d2d_copy_async(
+                                    (*ws_ptr_raw).ptr_offset(wsl.off_h),
+                                    clique.large_rank_ptr(rank) as *const c_void,
+                                    slice_bytes,
+                                    stream,
+                                )?;
+                            }
+                            dk_mgpu_system_barrier(
+                                bar_seq,
+                                bar_ready,
+                                rank as i32,
+                                p as i32,
+                                stream,
+                            );
                         }
-                        dk_mgpu_system_barrier(
-                            bar_seq,
-                            bar_ready,
-                            rank as i32,
-                            p as i32,
-                            stream,
-                        );
-                    }
+                        Ok(())
+                    };
+                    let mut met = false;
 
                     // 2. Run all 50 DiT blocks on `s_local` tokens with `exec_usp2d_attention_bf16`.
                     let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
                     let num_mod_segs = 3 * unique_t_ref.len();
                     let specs_ref = &m_cur.specs;
                     let layout_ref = &geo_ref.layout;
-                    let ws_ptr_raw = &ctx_cur.ws as *const ManagedWorkspace;
                     m_cur.streamer.run_all_in_context_pass(
                         &guard,
                         ctx_cur,
                         None,
                         |bi, blob_ptr, be| unsafe {
+                            if !met {
+                                meet()?;
+                                met = true;
+                            }
                             let ws_ref = &*ws_ptr_raw;
                             Self::exec_one_block_on_state_ext(
                                 specs_ref,
@@ -7125,6 +7136,10 @@ impl MiniMaxH3Model {
                             )
                         },
                     )?;
+                    if !met {
+                        // Every block was skipped.
+                        meet()?;
+                    }
 
                     // 3. Gather `[s_local, HIDDEN_SIZE]` slices back to Rank 0's `off_h_full`.
                     let valid_rows = seq_len.saturating_sub(rank * s_local).min(s_local);
