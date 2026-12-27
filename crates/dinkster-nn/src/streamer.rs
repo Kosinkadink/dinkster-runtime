@@ -1321,6 +1321,11 @@ impl BlockStreamer {
         arena.0.lock().unwrap().static_lora.as_ref()?.factor_owner()
     }
 
+    pub(crate) fn arrival_modules(&self) -> std::collections::HashSet<String> {
+        let ResidentStorage::Paged(arena) = &self.resident_storage else { return Default::default() };
+        arena.0.lock().unwrap().static_lora.as_ref().map(|ctrl| ctrl.arrival_modules()).unwrap_or_default()
+    }
+
     /// Count each packed host allocation once, including stems shared by several ranks.
     pub fn held_checkpoint_bytes_for<'a>(streams: impl IntoIterator<Item = &'a Self>) -> usize {
         use dinkster_hal::HostRamReclaimer;
@@ -5367,6 +5372,45 @@ mod tests {
             assert!(bytes.chunks_exact(2).all(|x| x == expected), "block {i}");
             Ok(())
         })
+    }
+
+    #[test]
+    fn a_mixed_adapter_bypasses_only_the_site_not_merged_on_arrival() -> Result<()> {
+        use crate::adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc};
+        use crate::static_lora::StaticLoraStorageMode;
+
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(2 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("dk_mixed_adapter_{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (base, block) = write_four_blocks(&dir, [1., 2., 3., 4.]);
+        let adapter = dir.join("adapter.safetensors");
+        dinkster_safetensors::write_f32_safetensors(&adapter, &[
+            ("a.lora_A.weight", &[1, 1024], &[1.; 1024]),
+            ("a.lora_B.weight", &[1024, 1], &[3.; 1024]),
+            ("b.lora_A.weight", &[1, 1024], &[2.; 1024]),
+            ("b.lora_B.weight", &[1024, 1], &[5.; 1024]),
+        ])?;
+        let (mut sites, mut model) = load_four_blocks(&be, &base, block)?;
+        sites.truncate(1);
+        model.register_static_lora_sites(sites);
+        let hooks = vec![AdapterHookSpec::new_bypass(&adapter, 1.)];
+        model.apply_static_lora_merge(Some(StaticLoraStorageMode::OnArrival), &hooks, Some(&base))?;
+        let targets = ["a", "b"].map(|name| LayerTargetDesc::single(name, name, 1024, 1024, false));
+        let bypass = AdapterHookRuntime::compile_unmerged(&be, hooks, &targets, &model)?.unwrap();
+        assert!(!bypass.has_active_site_idx(0));
+        assert!(bypass.has_active_site_idx(1));
+        check_four_blocks(&mut model, [4., 2., 3., 4.])?;
+        drop(bypass);
+        drop(model);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     /// A managed model gives its device memory back with no grant live, parked by its

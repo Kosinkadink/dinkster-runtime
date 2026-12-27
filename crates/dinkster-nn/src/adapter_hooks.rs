@@ -426,6 +426,8 @@ const STREAM_RING_SITES: usize = 4;
 pub struct AdapterHookRuntime {
     backend: Arc<CudaBackend>,
     hooks: Vec<AdapterHookSpec>,
+    /// Replica construction reloads file adapters, but cannot reproduce dynamic hooks.
+    from_arrival_plan: bool,
     /// The adapters' matrices, one block in a weight arena.
     weights: BlockStreamer,
     /// Keeps `weights` on the device at one address; `None` while parked or streamed.
@@ -457,7 +459,7 @@ impl AdapterHookRuntime {
         hooks: Vec<AdapterHookSpec>,
         targets: &[LayerTargetDesc],
     ) -> Result<Option<Self>> {
-        Self::compile_as(backend, hooks, targets, false)
+        Self::compile_as(backend, hooks, targets, false, None)
     }
 
     /// `compile` for a model that calls `begin_pass` around each of its passes. Loading the
@@ -469,7 +471,25 @@ impl AdapterHookRuntime {
         hooks: Vec<AdapterHookSpec>,
         targets: &[LayerTargetDesc],
     ) -> Result<Option<Self>> {
-        Self::compile_as(backend, hooks, targets, true)
+        Self::compile_as(backend, hooks, targets, true, None)
+    }
+
+    /// Pair a paged bypass with the same adapters' on-arrival merge plan.
+    pub fn compile_unmerged(
+        backend: &Arc<CudaBackend>,
+        hooks: Vec<AdapterHookSpec>,
+        targets: &[LayerTargetDesc],
+        weights: &BlockStreamer,
+    ) -> Result<Option<Self>> {
+        Self::compile_as(backend, hooks, targets, true, Some(weights))
+    }
+
+    pub fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        Some(self.weights.shared_host_weights()?)
+    }
+
+    pub fn from_arrival_plan(&self) -> bool {
+        self.from_arrival_plan
     }
 
     fn compile_as(
@@ -477,8 +497,11 @@ impl AdapterHookRuntime {
         hooks: Vec<AdapterHookSpec>,
         targets: &[LayerTargetDesc],
         paged: bool,
+        merged: Option<&BlockStreamer>,
     ) -> Result<Option<Self>> {
-        if hooks.is_empty() {
+        let from_arrival_plan = merged.is_some();
+        let merged = merged.map(BlockStreamer::arrival_modules).unwrap_or_default();
+        if hooks.is_empty() || targets.iter().all(|t| t.sub_modules.iter().all(|(name, _)| merged.contains(name))) {
             return Ok(None);
         }
         if hooks.len() > 64 {
@@ -530,6 +553,10 @@ impl AdapterHookRuntime {
             for (k, src) in sources.iter().enumerate() {
                 let mut sub_off = 0usize;
                 for (mod_pfx, sub_out) in &tgt.sub_modules {
+                    if merged.contains(mod_pfx) {
+                        sub_off += *sub_out;
+                        continue;
+                    }
                     if let Some(pair) = src.get_pair(mod_pfx)? {
                         if pair.in_features == in_f
                             && pair.out_features == *sub_out
@@ -749,6 +776,7 @@ impl AdapterHookRuntime {
         let mut rt = Self {
             backend: Arc::clone(backend),
             hooks,
+            from_arrival_plan,
             weights,
             weights_held,
             paged,

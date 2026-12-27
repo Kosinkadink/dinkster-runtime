@@ -3017,12 +3017,14 @@ enum VelocityBuffers<'a> {
 
 impl MiniMaxH3Model {
     pub(crate) fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
-        (self.lora_path.is_none() && self.hook_rt.is_none() && self.control_hooks.is_empty())
+        (self.lora_path.is_none() && self.hook_rt.as_ref().is_none_or(AdapterHookRuntime::from_arrival_plan)
+            && self.control_hooks.is_empty())
             .then_some(&self.adaln.source)
     }
 
-    pub(crate) fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
-        self.streamer.factor_owner()
+    pub(crate) fn factor_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.streamer.factor_owner().into_iter()
+            .chain(self.hook_rt.as_ref().and_then(AdapterHookRuntime::factor_owner)).collect()
     }
 
     pub(crate) fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
@@ -3587,12 +3589,24 @@ impl MiniMaxH3Model {
 
     /// Compiles and attaches zero-recalc dynamic/scheduled/conditioning-scoped LoRA hooks (`AdapterHookRuntime`).
     pub fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.install_hooks(hooks, false)
+    }
+
+    pub(crate) fn attach_unmerged_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.install_hooks(hooks, true)
+    }
+
+    fn install_hooks(&mut self, hooks: Vec<AdapterHookSpec>, unmerged: bool) -> Result<usize> {
         self.backend.bind_thread();
         let _ = self.backend.sync_all();
         self.hook_rt = None;
         self.prewarmed_s_lens.clear();
         self.streamer.invalidate_graphs();
-        self.hook_rt = AdapterHookRuntime::compile_paged(&self.backend, hooks, &self.hook_targets)?;
+        self.hook_rt = if unmerged {
+            AdapterHookRuntime::compile_unmerged(&self.backend, hooks, &self.hook_targets, &self.streamer)?
+        } else {
+            AdapterHookRuntime::compile_paged(&self.backend, hooks, &self.hook_targets)?
+        };
         if self.parked {
             if let Some(hooks) = self.hook_rt.as_mut() {
                 hooks.park()?;
