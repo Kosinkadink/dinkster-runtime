@@ -127,7 +127,7 @@ impl ManagedResources for UnifiedWanModel {
     fn host_weights(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
         Declared::Present(self.engine.host_weight_owners())
     }
-    fn adapter_factors(&self) -> Declared<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+    fn adapter_factors(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
         Declared::Absent(Self::NO_ADAPTERS)
     }
     fn leave_workspace_idle(&mut self) -> Declared<()> {
@@ -2202,8 +2202,8 @@ impl ManagedResources for UnifiedMiniMaxH3Model {
         Declared::Present(self.engine.host_weight_owners())
     }
 
-    fn adapter_factors(&self) -> Declared<Option<Arc<dyn dinkster_hal::HostWeightOwner>>> {
-        Declared::Present(self.engine.factor_owner())
+    fn adapter_factors(&self) -> Declared<Vec<Arc<dyn dinkster_hal::HostWeightOwner>>> {
+        Declared::Present(self.engine.factor_owners())
     }
 
     fn leave_workspace_idle(&mut self) -> Declared<()> {
@@ -2299,6 +2299,7 @@ impl DiffusionModel for UnifiedMiniMaxH3Model {
         self.engine.set_static_lora_merge(
             Some(dinkster_nn::static_lora::StaticLoraStorageMode::OnArrival), hooks.clone(),
         )?;
+        self.engine.attach_unmerged_hooks(hooks.clone())?;
         // The short-lived refiner uses the same bypass math as the standalone H3 loader.
         for hook in &mut hooks {
             hook.force_bypass = true;

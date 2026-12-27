@@ -378,9 +378,8 @@ __device__ __forceinline__ unsigned convrot_numerator(float2 a) {
 // the converter supplies rounding and upper saturation without scalar CVTs.
 template <bool BFloat>
 __device__ __forceinline__ unsigned convrot_encode_int8x4(unsigned n0, unsigned n1, float inv) {
-// Generic PTX and older assemblers need the scalar conversion below.
-#if CUDA_VERSION >= 13020 && __CUDA_ARCH__ >= 1000 && \
-    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+// S2F6 conversion requires an architecture-specific target, not a family target.
+#if CUDA_VERSION >= 13020 && __CUDA_ARCH__ >= 1000 && defined(__CUDA_ARCH_SPECIFIC__)
     if constexpr (BFloat) {
         unsigned r;
         asm("{ .reg .b32 q01,q23,lo; .reg .b16 out01,out23,sf; .reg .f32 "

@@ -24,7 +24,7 @@ use dinkster_kernels::{
     dk_swiglu_bf16, flash_attn_bf16_checked, has_cutlass_int8, EpilogueMode, InputAct,
 };
 use dinkster_nn::{
-    adapter_hooks::{AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
+    adapter_hooks::{AdapterFactorLayout, AdapterHookRuntime, AdapterHookSpec, LayerTargetDesc},
     exec_linear, exec_usp2d_attention_bf16,
     orchestrator::{ExactFootprint, ParkableStage},
     p2p_copy_stream_to_peer, p2p_handoff_bf16_activation, pack_linear, prewarm_linear,
@@ -2946,39 +2946,6 @@ fn head_capacity(st: &SafetensorsFile) -> Result<usize> {
 
 const BLOCK_LINEARS: [&str; 4] = ["attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"];
 
-/// Each rank packs its own BF16 factors, independently of the shared checkpoint.
-fn lora_host_capacity(path: &Path) -> Result<usize> {
-    let archive = LoraArchive::open(path, 1.0)?;
-    let mut bytes = 0;
-    let mut denoiser = 0;
-    for (prefix, count) in [("blocks", NUM_LAYERS), ("token_refiner.blocks", REFINER_LAYERS)] {
-        for i in 0..count {
-            for (name, (input, output)) in BLOCK_LINEARS.into_iter().zip([
-                (HIDDEN_SIZE, QKV_DIM), (ATTN_INNER, HIDDEN_SIZE),
-                (HIDDEN_SIZE, FFN_FC1_OUT), (FFN_HIDDEN, HIDDEN_SIZE),
-            ]) {
-                let key = format!("{prefix}.{i}.{name}");
-                if let Some(pair) = archive.get_pair(&key)? {
-                    anyhow::ensure!((pair.in_features, pair.out_features) == (input, output),
-                        "Incompatible LoRA dimensions for {key}");
-                    bytes += (input * pair.rank * 2).next_multiple_of(256)
-                        + (output * pair.rank * 2).next_multiple_of(256);
-                }
-            }
-        }
-        if prefix == "blocks" {
-            denoiser = std::mem::take(&mut bytes);
-        }
-    }
-    if let Some(pair) = archive.get_pair("condition_proj")? {
-        anyhow::ensure!((pair.in_features, pair.out_features) == (TEXT_DIM, HIDDEN_SIZE),
-            "Incompatible LoRA dimensions for condition_proj");
-        bytes += (TEXT_DIM + HIDDEN_SIZE) * pair.rank * 2;
-    }
-    anyhow::ensure!(denoiser + bytes > 0, "No supported MiniMax H3 LoRA pairs");
-    Ok(crate::host_layout::mapped_blocks(&[denoiser, bytes]))
-}
-
 /// Packs block `i`, with `lora` merged into its weights when one is given.
 fn pack_block(
     st: &SafetensorsFile,
@@ -2999,11 +2966,22 @@ fn pack_block(
 }
 
 /// A pack-time adapter can change the stored layout. Arena adapters are applied later.
+fn block_layout<'a>(
+    st: &'a SafetensorsFile,
+    lora: Option<(&'a LoraArchive, &'a GpuLoraMerger)>,
+) -> impl Iterator<Item = Result<(usize, DitBlockSpec)>> + 'a {
+    (0..NUM_LAYERS).map(move |i| {
+        let mut layout = WindowBlobSink::measure();
+        let block = pack_block(st, i, lora, &mut layout)?;
+        Ok((layout.next_offset(), block))
+    })
+}
+
 fn block_capacities(
     st: &SafetensorsFile,
     lora: Option<(&LoraArchive, &GpuLoraMerger)>,
 ) -> Result<Vec<usize>> {
-    (0..NUM_LAYERS).map(|i| packed_bytes(|b| pack_block(st, i, lora, b))).collect()
+    block_layout(st, lora).map(|entry| entry.map(|(bytes, _)| bytes)).collect()
 }
 
 enum VelocityBuffers<'a> {
@@ -3020,12 +2998,14 @@ enum VelocityBuffers<'a> {
 
 impl MiniMaxH3Model {
     pub(crate) fn replica_source(&self) -> Option<&crate::DiskSourceStamp> {
-        (self.lora_path.is_none() && self.hook_rt.is_none() && self.control_hooks.is_empty())
+        (self.lora_path.is_none() && self.hook_rt.as_ref().is_none_or(AdapterHookRuntime::from_arrival_plan)
+            && self.control_hooks.is_empty())
             .then_some(&self.adaln.source)
     }
 
-    pub(crate) fn factor_owner(&self) -> Option<Arc<dyn dinkster_hal::HostWeightOwner>> {
-        self.streamer.factor_owner()
+    pub(crate) fn factor_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
+        self.streamer.factor_owner().into_iter()
+            .chain(self.hook_rt.as_ref().and_then(AdapterHookRuntime::factor_owner)).collect()
     }
 
     pub(crate) fn host_weight_owners(&self) -> Vec<Arc<dyn dinkster_hal::HostWeightOwner>> {
@@ -3045,21 +3025,58 @@ impl MiniMaxH3Model {
     ) -> Result<HostDemand> {
         use crate::host_layout::mapped_blocks;
         let st = SafetensorsFile::open(path)?;
-        let mut caps = block_capacities(&st, None)?;
+        let archives = adapters.iter().map(|p| LoraArchive::open(p, 1.0)).collect::<Result<Vec<_>>>()?;
+        let mut matched = vec![false; archives.len()];
+        let mut ranks = Vec::with_capacity(archives.len());
+        let mut add = |layout: &mut AdapterFactorLayout, key: &str, spec: &LinearSpec, merge| -> Result<()> {
+            ranks.clear();
+            for (archive, found) in archives.iter().zip(&mut matched) {
+                if let Some(pair) = archive.get_pair(key)? {
+                    anyhow::ensure!((pair.in_features, pair.out_features) == (spec.in_features, spec.out_features),
+                        "Incompatible LoRA dimensions for {key}");
+                    *found = true;
+                    ranks.push(pair.rank);
+                }
+            }
+            layout.add_site(spec.in_features, spec.out_features, &ranks, merge);
+            Ok(())
+        };
+        let mut denoiser = AdapterFactorLayout::default();
+        let mut caps = Vec::with_capacity(NUM_LAYERS + 2);
+        for (i, entry) in block_layout(&st, None).enumerate() {
+            let (bytes, block) = entry?;
+            caps.push(bytes);
+            if !archives.is_empty() {
+                let linears = [block.qkv_proj, block.out_proj, block.fc1, block.fc2];
+                for (name, spec) in BLOCK_LINEARS.into_iter().zip(linears) {
+                    let site = StaticLoraLayerSite { block_idx: i, checkpoint_prefix: format!("blocks.{i}.{name}"), spec };
+                    add(&mut denoiser, &site.checkpoint_prefix, &site.spec, site.modified_span().is_some())?;
+                }
+            }
+        }
         let streamed = mapped_blocks(&caps);
         let largest = mapped_blocks(&[*caps.iter().max().context("Empty denoiser")?]);
         caps.push(head_capacity(&st)?);
-        // A new prompt can load the refiner while the entire denoiser is resident.
-        caps.push(token_refiner_capacity(&st)?);
+        // A new prompt loads a separate bypass blob while the denoiser is resident.
+        let mut refiner = AdapterFactorLayout::default();
+        caps.push(packed_bytes(|b| {
+            let (condition, blocks, _) = pack_refiner(&st, b)?;
+            add(&mut refiner, "condition_proj", &condition, false)?;
+            for (i, (_, _, _, _, qkv, out, fc1, fc2)) in blocks.iter().enumerate() {
+                for (name, spec) in BLOCK_LINEARS.into_iter().zip([qkv, out, fc1, fc2]) {
+                    add(&mut refiner, &format!("token_refiner.blocks.{i}.{name}"), spec, false)?;
+                }
+            }
+            Ok(())
+        })?);
+        anyhow::ensure!(matched.into_iter().all(|found| found), "No supported MiniMax H3 LoRA pairs");
         let mut demand = HostDemand {
             total: mapped_blocks(&caps) + dinkster_safetensors::OpenFileReadAhead::host_capacity(),
             streamed,
             largest,
+            factors: denoiser.mapped_bytes() + refiner.mapped_bytes(),
             ..Default::default()
         };
-        for adapter in adapters {
-            demand.factors += lora_host_capacity(adapter)?;
-        }
         if st.contains("adaln_t_table") {
             demand.total += CurveWeights::host_bytes(&st)?;
             return Ok(demand);
@@ -3589,12 +3606,24 @@ impl MiniMaxH3Model {
 
     /// Compiles and attaches zero-recalc dynamic/scheduled/conditioning-scoped LoRA hooks (`AdapterHookRuntime`).
     pub fn attach_adapter_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.install_hooks(hooks, false)
+    }
+
+    pub(crate) fn attach_unmerged_hooks(&mut self, hooks: Vec<AdapterHookSpec>) -> Result<usize> {
+        self.install_hooks(hooks, true)
+    }
+
+    fn install_hooks(&mut self, hooks: Vec<AdapterHookSpec>, unmerged: bool) -> Result<usize> {
         self.backend.bind_thread();
         let _ = self.backend.sync_all();
         self.hook_rt = None;
         self.prewarmed_s_lens.clear();
         self.streamer.invalidate_graphs();
-        self.hook_rt = AdapterHookRuntime::compile_paged(&self.backend, hooks, &self.hook_targets)?;
+        self.hook_rt = if unmerged {
+            AdapterHookRuntime::compile_unmerged(&self.backend, hooks, &self.hook_targets, &self.streamer)?
+        } else {
+            AdapterHookRuntime::compile_paged(&self.backend, hooks, &self.hook_targets)?
+        };
         if self.parked {
             if let Some(hooks) = self.hook_rt.as_mut() {
                 hooks.park()?;

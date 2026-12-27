@@ -34,10 +34,22 @@ struct Sparse {
     topk_permille: u16,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionSite {
+    #[serde(rename = "self")]
+    SelfAttention,
+    TextCross,
+    ImageCross,
+    /// The collective already resolved self-attention before starting the ranks.
+    Exchange,
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 struct Dispatch {
     step: usize,
     block: usize,
+    site: AttentionSite,
     requested: &'static str,
     actual: &'static str,
     reason: Option<&'static str>,
@@ -118,7 +130,8 @@ impl AttentionSchedule {
             .map_or(self.dense, |row| row.method);
         let mut options = AttentionOptions::from_policy(dense);
         if let Some(s) = &self.sparse {
-            if (s.start..s.end).contains(&progress)
+            if ctx.site == AttentionSite::SelfAttention
+                && (s.start..s.end).contains(&progress)
                 && !s.dense_blocks.contains(&block)
                 && tokens >= s.min_tokens as usize
             {
@@ -134,15 +147,16 @@ impl AttentionSchedule {
 
     pub(crate) fn record(
         &self,
-        step: usize,
+        ctx: &AttentionStepContext,
         block: usize,
         requested: Method,
         actual: &'static str,
         reason: Option<&'static str>,
     ) {
         self.dispatches.lock().unwrap().insert(Dispatch {
-            step,
+            step: ctx.step_idx,
             block,
+            site: ctx.site,
             requested: requested.as_str(),
             actual,
             reason,
@@ -159,7 +173,7 @@ impl AttentionStepContext {
         tokens: usize,
         actual: &'static str,
     ) -> Result<Self> {
-        if let Some(plan) = self.schedule.take() {
+        if let Some(plan) = &self.schedule {
             for block in 0..blocks {
                 let requested = plan.select(&self, block, tokens).policy;
                 let reason = (requested != Method::AutoExact)
@@ -172,8 +186,9 @@ impl AttentionStepContext {
                     self.step_idx,
                     block
                 );
-                plan.record(self.step_idx, block, requested, actual, reason);
+                plan.record(&self, block, requested, actual, reason);
             }
+            self.site = AttentionSite::Exchange;
             self.policy = Method::AutoExact;
             self.options = AttentionOptions::from_policy(self.policy);
         }
@@ -184,6 +199,95 @@ impl AttentionStepContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_attention_keeps_dense_selection_and_reports_each_site() -> Result<()> {
+        use std::sync::Arc;
+        dinkster_hal::bind_thread_backend_kind(dinkster_hal::BackendKind::Cpu);
+        let _block = crate::AttentionBlockGuard::new(2);
+        let run = |ctx: AttentionStepContext| {
+            let _step = ctx.install();
+            let data = [0u16; 128];
+            let q = data.as_ptr().cast();
+            let mut out = [0u16; 128];
+            unsafe {
+                crate::flash_attn_bf16_checked(
+                    q,
+                    128,
+                    128,
+                    q,
+                    128,
+                    128,
+                    q,
+                    128,
+                    128,
+                    out.as_mut_ptr().cast(),
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    128,
+                    false,
+                    std::ptr::null_mut(),
+                )
+            }
+        };
+        let mut ctx = AttentionStepContext::new(Method::AutoExact, 0, 1);
+        let plan = Arc::new(AttentionSchedule::parse(r#"{"dense":"auto_exact"}"#)?);
+        ctx.schedule = Some(plan.clone());
+        for site in [
+            AttentionSite::SelfAttention,
+            AttentionSite::TextCross,
+            AttentionSite::ImageCross,
+        ] {
+            ctx.site = site;
+            run(ctx.clone())?;
+        }
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&plan.report()?)?;
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["site"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["self", "text_cross", "image_cross"]
+        );
+
+        // Only self-attention participates in the exchange. The rank still runs text locally.
+        let split = Arc::new(AttentionSchedule::parse(r#"{"dense":"ck_int8"}"#)?);
+        let mut rank = AttentionStepContext::new(Method::AutoExact, 0, 1);
+        rank.schedule = Some(split.clone());
+        let mut rank = rank.for_exchange(3, 512, "ulysses")?;
+        run(rank.clone())?;
+        rank.site = AttentionSite::TextCross;
+        run(rank)?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&split.report()?)?;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[2]["actual"], "ulysses");
+        assert_eq!(rows[3]["site"], "text_cross");
+        assert_eq!(rows[3]["requested"], "ck_int8");
+        assert!(rows[3]["reason"].is_string());
+
+        let plan = Arc::new(AttentionSchedule::parse(
+            r#"{"dense":"sage2++",
+            "sparse":{"method":"sol_sparse","start":0,"end":1000,"min_tokens":1,"tau_milli":1300}}"#,
+        )?);
+        ctx.schedule = Some(plan.clone());
+        run(ctx.clone())?;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&plan.report()?)?;
+        assert_eq!(rows[0]["requested"], "sage_int8_fp8");
+        assert_eq!(
+            rows[0]["reason"],
+            "Wan image cross-attention disables Sage attention"
+        );
+        ctx.schedule = Some(Arc::new(AttentionSchedule::parse(
+            r#"{"dense":"sage2++","require":true}"#,
+        )?));
+        assert!(run(ctx)
+            .unwrap_err()
+            .to_string()
+            .contains("image cross-attention"));
+        Ok(())
+    }
 
     #[test]
     fn sparse_exclusions_restore_the_dense_method_for_this_step_and_block() -> Result<()> {
