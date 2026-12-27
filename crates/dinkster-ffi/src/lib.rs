@@ -3133,6 +3133,7 @@ pub struct DkMgpuFluxHandle {
 /// `execution`, which lends it to a call the handle's kind allows and to no other.
 pub struct DkDiffusionHandle {
     pub window_layers: Vec<WindowPlanLayer>,
+    attention: Option<Arc<dinkster_kernels::AttentionSchedule>>,
     pub(crate) execution: managed::Execution<UniversalMultiGpuEngine>,
 }
 
@@ -3464,6 +3465,7 @@ fn diffusion_handle(
         }
         Ok(DkDiffusionHandle {
             window_layers: Vec::new(),
+            attention: None,
             execution: managed::Execution::ungranted(engine),
         })
     });

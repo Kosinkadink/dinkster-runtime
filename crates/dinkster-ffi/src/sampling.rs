@@ -23,6 +23,48 @@ use dinkster_samplers::{
 use std::ffi::c_char;
 use std::sync::Arc;
 
+impl DkDiffusionHandle {
+    pub(crate) fn attention_scope(&self) -> dinkster_nn::AttentionStepGuard {
+        dinkster_nn::AttentionStepContext {
+            schedule: self.attention.clone(),
+            ..Default::default()
+        }.install()
+    }
+}
+
+/// The caller holds the diffusion handle exclusively from setting the schedule
+/// through taking the report, including on cancellation and failed samples.
+#[no_mangle]
+pub unsafe extern "C" fn dk_diffusion_set_attention(
+    handle: *mut DkDiffusionHandle,
+    json: *const c_char,
+) -> i32 {
+    crate::managed::status((|| {
+        let handle = handle.as_mut().context("Null diffusion handle")?;
+        handle.attention = None;
+        let schedule = dinkster_kernels::AttentionSchedule::parse(cstr_to_str(json)?)?;
+        handle.attention = Some(Arc::new(schedule));
+        Ok(())
+    })())
+}
+
+/// Clears the schedule before delivering the report. The JSON pointer is valid
+/// only during the callback.
+#[no_mangle]
+pub unsafe extern "C" fn dk_diffusion_take_attention_report(
+    handle: *mut DkDiffusionHandle,
+    report: Option<extern "C" fn(*const c_char)>,
+) -> i32 {
+    crate::managed::status((|| {
+        let handle = handle.as_mut().context("Null diffusion handle")?;
+        if let (Some(plan), Some(report)) = (handle.attention.take(), report) {
+            let json = std::ffi::CString::new(plan.report()?)?;
+            report(json.as_ptr());
+        }
+        Ok(())
+    })())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dk_mgpu_diffusion_engine_create_with_adapters(
     handles: *const *const DkBackendHandle,
@@ -648,6 +690,7 @@ unsafe fn sample_conditioned_av(
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         forget_weight_ranges();
         let h = handle.as_mut().context("Null diffusion handle")?;
+        let _attention = h.attention_scope();
         let granted = granted?;
         let name = cstr_to_str(sampler)?;
         let latent = SampledLatent::VideoAudio { video: [frames, height, width], audio_steps: audio_frames };

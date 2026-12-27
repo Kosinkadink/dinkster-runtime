@@ -5570,6 +5570,28 @@ class _DiffusionRanks:
     _handle: int | None
     backends: tuple[DinksterBackend, ...]
 
+    @contextmanager
+    def _attention(
+        self, schedule: str | None, report: Callable[[str], None] | None
+    ) -> Iterator[None]:
+        """Scope the selection to a single sample under the resident handle's lock."""
+        if schedule is None:
+            yield
+            return
+        messages: list[bytes] = []
+        receive = ctypes.CFUNCTYPE(None, ctypes.c_char_p)(messages.append)
+        handle = ctypes.c_void_p(self._handle)
+        take = self._lib.dk_diffusion_take_attention_report
+        if self._lib.dk_diffusion_set_attention(handle, schedule.encode()):
+            _raise_last_err(self._lib, "dk_diffusion_set_attention")
+        try:
+            yield
+        finally:
+            if take(handle, receive):
+                _raise_last_err(self._lib, "dk_diffusion_take_attention_report")
+        if report is not None:
+            report(messages[0].decode())
+
     def mapped_bytes_by_rank(self) -> tuple[int, ...]:
         with self._lock:
             if not self._handle:
@@ -5891,6 +5913,8 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         granted_devices: int | None = None,
         backends: Sequence[DinksterBackend] | None = None,
         attention: str | None = None,
+        attention_schedule: str | None = None,
+        attention_report: Callable[[str], None] | None = None,
         strategy: str = "auto",
         windows: dict[str, Any] | None = None,
         keyframes: tuple[tuple[int, memoryview], ...] = (),
@@ -5982,7 +6006,7 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
             vp = (ctypes.c_float * (v.nbytes // 4)).from_buffer_copy(v)
             ap = (ctypes.c_float * (a.nbytes // 4)).from_buffer_copy(a)
         events = _SampleEvents(cancelled, progress, dispatch)
-        with self._lock:
+        with self._lock, self._attention(attention_schedule, attention_report):
             ranks = self._granted_ranks(granted_devices, backends)
             _bind(self._lib, "diffusion", grant, self._handle)
             rc = self._lib.dk_sample_conditioned_av_f32_with_events_v11(

@@ -180,6 +180,7 @@ impl UnifiedFluxModel {
         }
         let (height, width) = (shape.h, shape.w);
         let tokens = cond.s_txt + ranks[0].image_tokens(height, width);
+        let blocks = ranks[0].engine.total_blocks();
         let lanes = ranks.iter_mut().map(|rank| &mut **rank);
         let run_rank = |rank: dinkster_nn::SequenceRank<'_>, model: &mut UnifiedFluxModel| {
             let held = rank.stream_share(cond.s_txt)?;
@@ -206,7 +207,8 @@ impl UnifiedFluxModel {
                 )
             }
         };
-        let results = dinkster_nn::run_sequence_ranks(clique, config, tokens, lanes, run_rank);
+        let results =
+            dinkster_nn::run_sequence_ranks(clique, config, tokens, blocks, lanes, run_rank)?;
         let rows = dinkster_nn::settle_rank_pass(clique, results, || ())?.concat();
         let first = &mut *ranks[0];
         first.backend.bind_thread();
@@ -1551,6 +1553,7 @@ impl UnifiedQwenImageModel {
         }
         let (height, width) = (shape.h, shape.w);
         let tokens = cond.s_txt + ranks[0].image_tokens(height, width);
+        let blocks = ranks[0].engine.num_layers();
         let lanes = ranks.iter_mut().map(|rank| &mut **rank);
         let run_rank = |rank: dinkster_nn::SequenceRank<'_>, model: &mut UnifiedQwenImageModel| {
             let held = rank.stream_share(cond.s_txt)?;
@@ -1572,7 +1575,8 @@ impl UnifiedQwenImageModel {
                 )
             }
         };
-        let results = dinkster_nn::run_sequence_ranks(clique, config, tokens, lanes, run_rank);
+        let results =
+            dinkster_nn::run_sequence_ranks(clique, config, tokens, blocks, lanes, run_rank)?;
         let rows = dinkster_nn::settle_rank_pass(clique, results, || ())?.concat();
         let first = &mut *ranks[0];
         first.backend.bind_thread();

@@ -260,6 +260,7 @@ impl UnifiedWanModel {
             }
         }
         let x_f32 = joined.as_deref().unwrap_or(x_f32);
+        let blocks = ranks[0].engine.num_layers();
         let lanes = ranks.iter_mut().map(|rank| &mut **rank);
         let run_rank = |rank: dinkster_nn::SequenceRank<'_>, model: &mut UnifiedWanModel| {
             let x_dev = model.host_io.input(&model.backend, x_f32)?;
@@ -281,7 +282,8 @@ impl UnifiedWanModel {
                 )
             }
         };
-        let results = dinkster_nn::run_sequence_ranks(clique, config, tokens, lanes, run_rank);
+        let results =
+            dinkster_nn::run_sequence_ranks(clique, config, tokens, blocks, lanes, run_rank)?;
         let rows = dinkster_nn::settle_rank_pass(clique, results, || ())?.concat();
         let first = &mut *ranks[0];
         first.backend.bind_thread();

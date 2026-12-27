@@ -770,6 +770,7 @@ fn main() {
         ("ck_cutlass_int8", "cuda/ck/ops/cutlass_gemm_int8.cu"),
         ("ck_int8_linear", "cuda/ck/ops/int8_linear.cu"),
         ("ck_convrot_fast", "cuda/ck/ops/int8_linear.cu"),
+        ("sage_int8_fp8", "cuda/ck/sage_fp8/attention.cu"),
         ("ck_quant_qk_int8", "cuda/ck/sage_attention/quant_qk_int8.cu"),
         ("ck_quant_v_int8", "cuda/ck/sage_attention/quant_v_int8.cu"),
         ("ck_sage_launcher", "cuda/ck/sage_attention/sage_attn_launcher.cu"),
@@ -810,7 +811,10 @@ fn main() {
     };
     let fa2_header_mtime = newest_in_dirs(&["cuda/fa2"]);
     let sage3_header_mtime = newest_in_dirs(&["cuda/sage3"]);
-    let ck_header_mtime = newest_in_dirs(&["cuda/ck", "cuda/ck/ops", "cuda/ck/sage_attention"]);
+    let ck_header_mtime = newest_in_dirs(&[
+        "cuda/ck", "cuda/ck/ops", "cuda/ck/sage_attention",
+        "cuda/ck/sage_fp8", "cuda/ck/sage_fp8/qattn",
+    ]);
 
     let msvc_bin = find_windows_msvc_bin_dir(&target_arch);
     let win_cuda_shim = if is_windows {

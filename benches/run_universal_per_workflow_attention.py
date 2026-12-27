@@ -4,7 +4,7 @@
    `Sol-Attn` (arXiv:2607.24027) on cross-frame spatio-temporal Video-DiT attention maps (`S=8192`
    and `S=13960, H=42, D=128`), including ablation of `Spark-Reblock` and `Spark-Reweight`.
 2. Verifies bit-identical (`max_abs_diff == 0.0`) parity of `64 MiB`-workspace head-slice chunking
-   vs `512 MiB` full-workspace execution for `ck_int8`, `sol_sparse`, and `spark_sparse`, plus
+   vs `512 MiB` full-workspace execution for `ck_int8`, `sage_int8_fp8`, `sol_sparse`, and `spark_sparse`, plus
    non-contiguous strided-output parity.
 3. Verifies live single-daemon per-workflow attention customization (`auto_exact`, `ck_int8`,
    `sage2_fp8`, `sage3_nvfp4`, `hybrid_lossless`, `sol_sparse`, and ComfyUI-node-style
@@ -216,7 +216,7 @@ def main() -> None:
     print("\n[1/3] Verifying 64 MiB Head-Slice Chunking & Strided-Output Parity (S=13960, H=42, D=128)...", flush=True)
     q_big, k_big, v_big = _make_cross_frame_video_qkv(1, 13960, 42, 128, torch.bfloat16)
     chunk_parity: dict[str, Any] = {}
-    for pol in ("ck_int8", "sol_top25", "spark_top25"):
+    for pol in ("ck_int8", "sage_int8_fp8", "sol_top25", "spark_top25"):
         out_512 = torch.empty_like(q_big)
         out_64 = torch.empty_like(q_big)
         # Non-contiguous output buffer `[1, 13960, 42 + 16, 128]` (like Flux single-stream `cat_buf`):
@@ -245,6 +245,16 @@ def main() -> None:
             assert diff_chunk == 0.0, f"{pol} 64 MiB chunked mismatch: {diff_chunk}"
             assert diff_stride == 0.0, f"{pol} strided output mismatch: {diff_stride}"
         assert guard_untouched, f"{pol} overwrote strided tail!"
+        if pol == "sage_int8_fp8":
+            # A missing implementation could otherwise pass by running exact attention twice.
+            _call_dk(lib, "auto_exact", q_big, k_big, v_big, out_64, ws_64m, stream_ptr)
+            _call_dk(lib, pol, q_big, k_big, v_big, out_strided_view, ws_64m[:1], stream_ptr)
+            assert torch.equal(out_64, out_strided_view), "Insufficient scratch must use exact attention"
+            if cc >= (8, 9):
+                assert not torch.equal(out_512, out_64)
+                assert _metrics(out_64.float(), out_512)["cosine"] > 0.99
+            else:
+                assert torch.equal(out_512, out_64)
         chunk_parity[pol] = {
             "chunk64m_vs_full512m_max_abs_diff": diff_chunk,
             "chunk64m_vs_full512m_cosine": m_chunk["cosine"],

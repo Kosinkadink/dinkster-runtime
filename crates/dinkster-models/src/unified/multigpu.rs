@@ -1553,8 +1553,9 @@ fn sample_gang(
             let r_neg: &mut dyn DiffusionModel = rest[0];
 
             let (res_pos, res_neg) = std::thread::scope(|s| {
+                let positive_ctx = attn_ctx.clone();
                 let h_pos = s.spawn(dinkster_hal::inherit_cancel_probe(move || {
-                    let _attn_guard = attn_ctx.install();
+                    let _attn_guard = positive_ctx.install();
                     r_pos.backend().bind_thread();
                     let _ =
                         r_pos.update_hook_step_scales(sigma, max_sigma, shape.b.max(1), None)?;
@@ -1722,6 +1723,7 @@ impl<E: dinkster_samplers::WindowedVelocityEvaluator + Send>
             let mut handles = Vec::with_capacity(p_ranks);
             for (r_idx, worker) in self.workers.iter_mut().take(num_wins).enumerate() {
                 let win_ref = &windows;
+                let attn_ctx = attn_ctx.clone();
                 handles.push(
                     s.spawn(dinkster_hal::inherit_cancel_probe(move || {
                         let _attn_guard = attn_ctx.install();

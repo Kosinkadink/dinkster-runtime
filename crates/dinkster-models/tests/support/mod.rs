@@ -7,6 +7,7 @@
 use anyhow::Result;
 use dinkster_hal::multigpu::MultiGpuCommClique;
 use dinkster_hal::{BackendKind, BackendRegistry, CudaBackend};
+use dinkster_kernels::{AttentionPrecisionPolicy, AttentionSchedule, AttentionStepContext};
 use dinkster_models::unified::{DiffusionConditioning, DiffusionTensorShape};
 use dinkster_nn::Usp2dConfig;
 use std::fmt::Write as _;
@@ -256,10 +257,12 @@ pub const SPLIT_HEADS: usize = 6;
 
 /// Checks that a model of `SPLIT_HEADS` heads predicts the same with its text and image
 /// tokens divided among ranks as on one rank, for text and images that do not divide
-/// among the ranks. `prompt` makes the conditioning of a prompt of so many tokens.
-/// `predict` returns the prediction of one rank for `None`, and of the ranks of a split
-/// for its configuration.
+/// among the ranks, and that an attention method scheduled for its `blocks` blocks is
+/// settled before the ranks exchange. `prompt` makes the conditioning of a prompt of so
+/// many tokens. `predict` returns the prediction of one rank for `None`, and of the
+/// ranks of a split for its configuration.
 pub fn uneven_shares_match_one_rank(
+    blocks: usize,
     prompt: impl Fn(usize) -> DiffusionConditioning,
     mut predict: impl FnMut(
         Option<Usp2dConfig>,
@@ -324,5 +327,37 @@ pub fn uneven_shares_match_one_rank(
     let refused = predict(Some(config), &latent, shape, &prompt(1)).unwrap_err();
     let words = format!("{refused:#}");
     assert!(words.contains("1 and 15 tokens leave one of 2 ranks without a token of both"), "{words}");
+
+    // The exchange runs attention kernels of its own, so a method scheduled for the
+    // blocks cannot run in it. A preferred method is reported as replaced for every
+    // block and the ranks run exact attention. A required one is refused before a rank
+    // starts, and the ranks then run the next pass.
+    let cond = prompt(7);
+    let whole = predict(None, &latent, shape, &cond)?;
+    let mut scheduled = |require: bool| -> Result<(Arc<AttentionSchedule>, Result<Vec<f32>>)> {
+        let json = format!(r#"{{"dense": "sage2++", "require": {require}}}"#);
+        let schedule = Arc::new(AttentionSchedule::parse(&json)?);
+        let mut step = AttentionStepContext::new(AttentionPrecisionPolicy::AutoExact, 1, 4);
+        step.schedule = Some(schedule.clone());
+        let _step = step.install();
+        Ok((schedule, predict(Some(config), &latent, shape, &cond)))
+    };
+    let (preferred, prediction) = scheduled(false)?;
+    assert_eq!(prediction?, whole, "a preferred method changed the split prediction");
+    let report: serde_json::Value = serde_json::from_str(&preferred.report()?)?;
+    let replaced: Vec<_> = (0..blocks)
+        .map(|block| {
+            serde_json::json!({
+                "step": 1, "block": block, "requested": "sage_int8_fp8", "actual": "ulysses",
+                "reason": "Sequence exchange requires its own attention kernel",
+            })
+        })
+        .collect();
+    assert_eq!(report, serde_json::Value::Array(replaced));
+    let (required, refused) = scheduled(true)?;
+    let words = format!("{:#}", refused.unwrap_err());
+    assert!(words.contains("cannot run with ulysses at step 1, block 0"), "{words}");
+    assert_eq!(required.report()?, "[]");
+    assert_eq!(predict(Some(config), &latent, shape, &cond)?, whole);
     Ok(())
 }

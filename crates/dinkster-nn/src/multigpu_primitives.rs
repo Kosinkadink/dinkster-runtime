@@ -2003,26 +2003,37 @@ impl<'a> SequenceRank<'a> {
     }
 }
 
-/// Runs one sequence-split pass over `tokens` tokens: `run` once for each rank of `clique`,
-/// with that rank's lane, on a thread bound to the rank's device that carries the caller's
-/// cancellation probe and attention step. `run` ends with `SequenceRank::finish`.
+/// Runs one sequence-split pass over `tokens` tokens and the model's `blocks` blocks:
+/// `run` once for each rank of `clique`, with that rank's lane, on a thread bound to the
+/// rank's device that carries the caller's cancellation probe and attention step. `run`
+/// ends with `SequenceRank::finish`.
+///
+/// The exchange runs attention kernels of its own on shares of the heads and tokens, so
+/// the attention method a schedule asks for cannot run in it. Before any rank starts,
+/// `AttentionStepContext::for_exchange` settles the schedule for every block of the
+/// pass: a preferred method is reported as replaced, a required one fails here, and the
+/// ranks run exact attention.
 ///
 /// Returns what each rank returned, in rank order, for `settle_rank_pass`.
 pub fn run_sequence_ranks<L: Send, T: Send>(
     clique: &MultiGpuCommClique,
     config: Usp2dConfig,
     tokens: usize,
+    blocks: usize,
     lanes: impl IntoIterator<Item = L>,
     run: impl Fn(SequenceRank<'_>, L) -> Result<T> + Sync,
-) -> Vec<Result<T>> {
+) -> Result<Vec<Result<T>>> {
+    let exchange = if config.ring_degree > 1 { "ring" } else { "ulysses" };
+    let attention_step =
+        crate::current_attention_step_context().for_exchange(blocks, tokens, exchange)?;
     let rendezvous = RankRendezvous::new(clique.world_size());
-    let attention_step = crate::current_attention_step_context();
-    std::thread::scope(|s| {
+    Ok(std::thread::scope(|s| {
         let (rendezvous, run) = (&rendezvous, &run);
         let handles: Vec<_> = lanes
             .into_iter()
             .enumerate()
             .map(|(rank, lane)| {
+                let attention_step = attention_step.clone();
                 let run_rank = move || {
                     let pass = RankPassGuard::new(clique, rendezvous, rank);
                     let _attention = attention_step.install();
@@ -2039,7 +2050,7 @@ pub fn run_sequence_ranks<L: Send, T: Send>(
                 Err(_) => bail!("A rank of a sequence-split pass panicked"),
             })
             .collect()
-    })
+    }))
 }
 
 /// What every rank of a pass returned, in rank order, once the ranks have been joined.

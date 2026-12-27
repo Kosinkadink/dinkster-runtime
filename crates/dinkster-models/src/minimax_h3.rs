@@ -4206,6 +4206,7 @@ impl MiniMaxH3Model {
         batched_lane_spans: Option<&[(usize, usize)]>,
     ) -> Result<()> {
         let sp = &specs[local_bi];
+        let _attention_block = dinkster_nn::AttentionBlockGuard::new(global_bi);
         let s_ptr = be.compute_stream();
         let base_u8 = blob_ptr as *const u8;
         let norm_ptr = ws.ptr_offset(wsl.off_norm);
@@ -7196,7 +7197,7 @@ impl MiniMaxH3Model {
                     Ok(None)
                 }
             };
-            dinkster_nn::run_sequence_ranks(clique, usp_cfg, seq_len, lanes, run_rank)
+            dinkster_nn::run_sequence_ranks(clique, usp_cfg, seq_len, NUM_LAYERS, lanes, run_rank)?
         };
 
         ExecutionContext::finish_rank_pass(ranks_and_ctxs, clique, rank_results)?

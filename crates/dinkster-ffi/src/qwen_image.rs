@@ -116,6 +116,7 @@ pub unsafe extern "C" fn dk_qwen_image_sample_f32(
         || -> Result<()> {
             crate::sampling::forget_weight_ranges();
             let h = handle.as_mut().context("Null diffusion handle")?;
+            let _attention = h.attention_scope();
             let granted = crate::sampling::granted_ranks(ranks, rank_count)?;
             let name = cstr_to_str(sampler)?;
             let sampled = SampledLatent::Image { height, width };

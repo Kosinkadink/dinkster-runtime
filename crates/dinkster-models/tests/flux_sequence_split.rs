@@ -30,7 +30,7 @@ fn a_prediction_divided_among_ranks_is_the_prediction_of_one() -> Result<()> {
         cond.guidance = Some(3.5);
         cond
     };
-    support::uneven_shares_match_one_rank(prompt, |config, latent, shape, cond| {
+    support::uneven_shares_match_one_rank(4, prompt, |config, latent, shape, cond| {
         let Some(config) = config else {
             ranks[0].backend().bind_thread();
             return ranks[0].forward_raw_host_f32(latent, shape, &[0.637], cond, (0., 0.), None);

@@ -7,6 +7,9 @@
 use anyhow::{bail, Result};
 use std::ffi::c_void;
 
+mod attention_schedule;
+pub use attention_schedule::AttentionSchedule;
+
 pub mod dispatch;
 pub use dispatch::*;
 
@@ -1908,7 +1911,7 @@ pub enum AttentionPrecisionPolicy {
     BuiltinFa2Bf16 = 2,
     /// Dynamic `libcudnn.so.9` / `cudnn64_9.dll` C-Graph SDPA (falls back cleanly if absent).
     CudnnBf16 = 3,
-    /// `SageAttention2++` (`FP8 E4M3` `QK^T` + `FP8` `PV` with online softmax tile skip) on `>= 256` tokens.
+    /// Legacy FP8 QK and FP8 PV with online softmax tile skip, distinct from SageAttention2++.
     Sage2Fp8 = 4,
     /// Blackwell (`sm_120a`) `SageAttention3` Microscaling `NVFP4` (`E2M1` + `UE4M3` two-level block scaling
     /// + read-only `Q/K/V` mean-subtraction & `delta_s` synthesis) on `>= 256` tokens.
@@ -1925,6 +1928,9 @@ pub enum AttentionPrecisionPolicy {
     /// `Spark-Attn` (`arXiv:2611.24256`) `Spark-Reblock` (`INT8` MMA covariance tree token regrouping)
     /// + `Spark-Reweight` (anchor-query softmax mass-calibrated virtual summary keys) sparse `INT8` attention.
     SparkSparse = 9,
+    /// SageAttention2++: INT8 QK, E4M3 PV with FP16 partials
+    /// and FP32 running sums. No tile skipping. Unsupported calls use exact attention.
+    SageInt8Fp8 = 10,
 }
 
 impl Default for AttentionPrecisionPolicy {
@@ -1941,6 +1947,7 @@ impl AttentionPrecisionPolicy {
             "fa2" | "flash_attn2" | "builtin_fa2" | "builtin_fa2_bf16" => Ok(Self::BuiltinFa2Bf16),
             "cudnn" | "cudnn9" | "cudnn_bf16" | "cudnn_sdpa" => Ok(Self::CudnnBf16),
             "sage2" | "sage2_fp8" | "fp8" | "sage_fp8" => Ok(Self::Sage2Fp8),
+            "sage_int8_fp8" | "sage2++" | "sageattention2++" => Ok(Self::SageInt8Fp8),
             "sage3" | "sage3_nvfp4" | "nvfp4" | "fp4" | "sage_nvfp4" => Ok(Self::Sage3NvFp4),
             "hybrid" | "hybrid_lossless" | "sage3_hybrid" | "lossless_hybrid" => {
                 Ok(Self::HybridLossless)
@@ -1953,7 +1960,7 @@ impl AttentionPrecisionPolicy {
             "spark" | "spark_sparse" | "spark_attn" | "spark_tau1" | "spark_top50"
             | "spark_top25" | "spark_top12" => Ok(Self::SparkSparse),
             other => bail!(
-                "Unknown attention_policy '{other}' (expected auto_exact, builtin_tma_bf16, builtin_fa2_bf16, cudnn_bf16, ck_int8, sage2_fp8, sage3_nvfp4, hybrid_lossless, sol_sparse, or spark_sparse)"
+                "Unknown attention_policy '{other}' (expected auto_exact, builtin_tma_bf16, builtin_fa2_bf16, cudnn_bf16, ck_int8, sage2_fp8, sage_int8_fp8, sage3_nvfp4, hybrid_lossless, sol_sparse, or spark_sparse)"
             ),
         }
     }
@@ -1966,6 +1973,7 @@ impl AttentionPrecisionPolicy {
             Self::BuiltinFa2Bf16 => "builtin_fa2_bf16",
             Self::CudnnBf16 => "cudnn_bf16",
             Self::Sage2Fp8 => "sage2_fp8",
+            Self::SageInt8Fp8 => "sage_int8_fp8",
             Self::Sage3NvFp4 => "sage3_nvfp4",
             Self::HybridLossless => "hybrid_lossless",
             Self::CkInt8 => "ck_int8",
@@ -1986,6 +1994,7 @@ impl AttentionPrecisionPolicy {
             7 => Self::CkInt8,
             8 => Self::SolSparse,
             9 => Self::SparkSparse,
+            10 => Self::SageInt8Fp8,
             _ => Self::AutoExact,
         }
     }
@@ -2087,8 +2096,9 @@ pub fn set_default_attention_policy(policy: AttentionPrecisionPolicy) {
 }
 
 /// Thread-propagatable snapshot of the active `(options, step_idx, total_steps)` denoising step context.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct AttentionStepContext {
+    pub schedule: Option<std::sync::Arc<AttentionSchedule>>,
     pub active: bool,
     pub policy: AttentionPrecisionPolicy,
     pub options: AttentionOptions,
@@ -2099,6 +2109,7 @@ pub struct AttentionStepContext {
 impl Default for AttentionStepContext {
     fn default() -> Self {
         Self {
+            schedule: None,
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
             options: AttentionOptions::from_policy(AttentionPrecisionPolicy::AutoExact),
@@ -2117,6 +2128,7 @@ impl AttentionStepContext {
     #[inline]
     pub fn with_options(options: AttentionOptions, step_idx: usize, total_steps: usize) -> Self {
         Self {
+            schedule: None,
             active: true,
             policy: options.policy,
             options,
@@ -2131,7 +2143,7 @@ impl AttentionStepContext {
     }
 
     #[inline]
-    pub fn effective_options(self) -> AttentionOptions {
+    pub fn effective_options(&self) -> AttentionOptions {
         if self.active {
             let mut o = self.options;
             o.policy = self.policy;
@@ -2142,7 +2154,7 @@ impl AttentionStepContext {
     }
 
     #[inline]
-    fn resolve_concrete_policy(self, raw: AttentionPrecisionPolicy) -> AttentionPrecisionPolicy {
+    fn resolve_concrete_policy(&self, raw: AttentionPrecisionPolicy) -> AttentionPrecisionPolicy {
         match raw {
             AttentionPrecisionPolicy::HybridLossless => {
                 let is_boundary = if self.total_steps >= 12 {
@@ -2165,7 +2177,7 @@ impl AttentionStepContext {
     }
 
     #[inline]
-    pub fn resolve_fallback_policy(self) -> AttentionPrecisionPolicy {
+    pub fn resolve_fallback_policy(&self) -> AttentionPrecisionPolicy {
         let opts = self.effective_options();
         let fb = match opts.fallback_policy {
             AttentionPrecisionPolicy::SolSparse | AttentionPrecisionPolicy::SparkSparse => {
@@ -2177,7 +2189,7 @@ impl AttentionStepContext {
     }
 
     #[inline]
-    pub fn is_step_in_active_window(self) -> bool {
+    pub fn is_step_in_active_window(&self) -> bool {
         let opts = self.effective_options();
         if opts.start_permille == 0 && opts.end_permille >= 1000 {
             return true;
@@ -2188,7 +2200,7 @@ impl AttentionStepContext {
     }
 
     #[inline]
-    pub fn resolve_effective_policy(self) -> AttentionPrecisionPolicy {
+    pub fn resolve_effective_policy(&self) -> AttentionPrecisionPolicy {
         let opts = self.effective_options();
         if !self.is_step_in_active_window() {
             return self.resolve_fallback_policy();
@@ -2198,8 +2210,9 @@ impl AttentionStepContext {
 }
 
 std::thread_local! {
-    static TLS_ATTN_STEP_CTX: std::cell::Cell<AttentionStepContext> =
-        const { std::cell::Cell::new(AttentionStepContext {
+    static TLS_ATTN_STEP_CTX: std::cell::RefCell<AttentionStepContext> =
+        const { std::cell::RefCell::new(AttentionStepContext {
+            schedule: None,
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
             options: AttentionOptions::from_policy(AttentionPrecisionPolicy::AutoExact),
@@ -2232,11 +2245,7 @@ impl AttentionStepGuard {
 
     #[inline]
     pub fn from_context(ctx: AttentionStepContext) -> Self {
-        let prev = TLS_ATTN_STEP_CTX.with(|c| {
-            let old = c.get();
-            c.set(ctx);
-            old
-        });
+        let prev = TLS_ATTN_STEP_CTX.with(|c| c.replace(ctx));
         Self { prev }
     }
 }
@@ -2244,8 +2253,7 @@ impl AttentionStepGuard {
 impl Drop for AttentionStepGuard {
     #[inline]
     fn drop(&mut self) {
-        let prev = self.prev;
-        TLS_ATTN_STEP_CTX.with(|c| c.set(prev));
+        TLS_ATTN_STEP_CTX.with(|c| std::mem::swap(&mut *c.borrow_mut(), &mut self.prev));
     }
 }
 
@@ -2319,7 +2327,7 @@ pub fn current_attention_sink_hint() -> u32 {
 
 #[inline]
 pub fn current_attention_step_context() -> AttentionStepContext {
-    TLS_ATTN_STEP_CTX.with(|c| c.get())
+    TLS_ATTN_STEP_CTX.with(|c| c.borrow().clone())
 }
 
 #[inline]
@@ -2381,7 +2389,9 @@ pub fn current_step_may_use_cudnn() -> bool {
     let opts = ctx.effective_options();
     let eff_cudnn = matches!(
         eff,
-        AttentionPrecisionPolicy::AutoExact | AttentionPrecisionPolicy::CudnnBf16
+        AttentionPrecisionPolicy::AutoExact
+            | AttentionPrecisionPolicy::CudnnBf16
+            | AttentionPrecisionPolicy::SageInt8Fp8
     );
     let fb_cudnn = (opts.dense_blocks_mask != 0
         || matches!(
@@ -2394,7 +2404,9 @@ pub fn current_step_may_use_cudnn() -> bool {
         ))
         && matches!(
             fb,
-            AttentionPrecisionPolicy::AutoExact | AttentionPrecisionPolicy::CudnnBf16
+            AttentionPrecisionPolicy::AutoExact
+                | AttentionPrecisionPolicy::CudnnBf16
+                | AttentionPrecisionPolicy::SageInt8Fp8
         );
     (eff_cudnn || fb_cudnn) && unsafe { dk_has_cudnn_sdpa() }
 }
@@ -2423,6 +2435,7 @@ const LOWBIT_ATTN_MIN_SEQ: usize = 256;
 #[inline]
 unsafe fn run_exact_attn_hierarchy(
     policy: AttentionPrecisionPolicy,
+    require: bool,
     q: *const c_void,
     q_stride_b: usize,
     q_stride_s: usize,
@@ -2444,7 +2457,7 @@ unsafe fn run_exact_attn_hierarchy(
     is_bf16: bool,
     is_causal: bool,
     stream: *mut c_void,
-) -> bool {
+) -> Option<&'static str> {
     let dt_flag = i32::from(is_bf16);
     let causal_flag = i32::from(is_causal);
     let hd = head_dim as i64;
@@ -2478,7 +2491,7 @@ unsafe fn run_exact_attn_hierarchy(
                 causal_flag,
                 stream,
             ) {
-                return true;
+                return Some("builtin_fa2_bf16");
             }
         }
         AttentionPrecisionPolicy::BuiltinTmaBf16 => {
@@ -2509,7 +2522,10 @@ unsafe fn run_exact_attn_hierarchy(
                 causal_flag,
                 stream,
             ) {
-                return true;
+                return Some("builtin_tma_bf16");
+            }
+            if require {
+                return None;
             }
             if dk_fa2_fwd(
                 q,
@@ -2538,7 +2554,7 @@ unsafe fn run_exact_attn_hierarchy(
                 causal_flag,
                 stream,
             ) {
-                return true;
+                return Some("builtin_fa2_bf16");
             }
         }
         AttentionPrecisionPolicy::CudnnBf16 => {
@@ -2571,7 +2587,10 @@ unsafe fn run_exact_attn_hierarchy(
                 causal_flag,
                 stream,
             ) {
-                return true;
+                return Some("cudnn_bf16");
+            }
+            if require {
+                return None;
             }
             if dk_fa_tma_ws_fwd(
                 q,
@@ -2600,7 +2619,7 @@ unsafe fn run_exact_attn_hierarchy(
                 causal_flag,
                 stream,
             ) {
-                return true;
+                return Some("builtin_tma_bf16");
             }
             if dk_fa2_fwd(
                 q,
@@ -2629,7 +2648,7 @@ unsafe fn run_exact_attn_hierarchy(
                 causal_flag,
                 stream,
             ) {
-                return true;
+                return Some("builtin_fa2_bf16");
             }
         }
         _ => {
@@ -2673,7 +2692,7 @@ unsafe fn run_exact_attn_hierarchy(
                         stream,
                     )
                 {
-                    return true;
+                    return Some("cudnn_bf16");
                 }
                 if dk_fa_tma_ws_fwd(
                     q,
@@ -2702,7 +2721,7 @@ unsafe fn run_exact_attn_hierarchy(
                     causal_flag,
                     stream,
                 ) {
-                    return true;
+                    return Some("builtin_tma_bf16");
                 }
             }
             if dk_fa2_fwd(
@@ -2732,7 +2751,7 @@ unsafe fn run_exact_attn_hierarchy(
                 causal_flag,
                 stream,
             ) {
-                return true;
+                return Some("builtin_fa2_bf16");
             }
             if dk_fa_tma_ws_fwd(
                 q,
@@ -2761,7 +2780,7 @@ unsafe fn run_exact_attn_hierarchy(
                 causal_flag,
                 stream,
             ) {
-                return true;
+                return Some("builtin_tma_bf16");
             }
             if dk_has_cudnn_sdpa()
                 && dk_cudnn_sdpa_fwd(
@@ -2794,11 +2813,14 @@ unsafe fn run_exact_attn_hierarchy(
                     stream,
                 )
             {
-                return true;
+                return Some("cudnn_bf16");
             }
         }
     }
 
+    if require && policy != AttentionPrecisionPolicy::AutoExact {
+        return None;
+    }
     if o_stride_s == hq * head_dim && o_stride_b == sq * hq * head_dim {
         let rc = if is_bf16 {
             dk_flash_attn_bf16(
@@ -2844,10 +2866,10 @@ unsafe fn run_exact_attn_hierarchy(
             )
         };
         if rc == 0 {
-            return true;
+            return Some("flash_exact");
         }
     }
-    false
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3256,9 +3278,34 @@ unsafe fn flash_attn_strided_out_dispatch(
     is_causal: bool,
     stream: *mut c_void,
 ) -> Result<()> {
+    use AttentionPrecisionPolicy as Method;
     let ctx = current_attention_step_context();
-    let opts = ctx.effective_options();
+    let scheduled = ctx.schedule.as_ref().zip(current_attention_block_index());
+    let mut opts = ctx.effective_options();
     let mut eff_policy = ctx.resolve_effective_policy();
+    if let Some((plan, block)) = scheduled {
+        opts = plan.select(&ctx, block, sq);
+        eff_policy = opts.policy;
+    }
+    let requested = eff_policy;
+    let require = scheduled.is_some_and(|(plan, _)| plan.require);
+    let done = |actual: &'static str| {
+        if let Some((plan, block)) = scheduled {
+            let reason = if actual == requested.as_str() || requested == Method::AutoExact {
+                None
+            } else if sq != skv || hq != hkv || is_causal {
+                Some("Requested kernel declined this attention layout")
+            } else if head_dim != 128 && matches!(requested, Method::SageInt8Fp8 | Method::SolSparse | Method::SparkSparse) {
+                Some("Requested kernel needs head width 128")
+            } else if sq < LOWBIT_ATTN_MIN_SEQ && matches!(requested, Method::SageInt8Fp8 | Method::Sage2Fp8 | Method::Sage3NvFp4) {
+                Some("Sequence is below the quantized attention threshold")
+            } else {
+                Some("Requested kernel unavailable for this device, shape or managed workspace")
+            };
+            plan.record(ctx.step_idx, block, requested, actual, reason);
+        }
+        Ok(())
+    };
     if opts.dense_blocks_mask != 0 && ctx.is_step_in_active_window() {
         if let Some(bi) = current_attention_block_index() {
             if bi < 64 && ((opts.dense_blocks_mask >> bi) & 1) != 0 {
@@ -3273,6 +3320,7 @@ unsafe fn flash_attn_strided_out_dispatch(
     if matches!(
         eff_policy,
         AttentionPrecisionPolicy::Sage3NvFp4
+            | AttentionPrecisionPolicy::SageInt8Fp8
             | AttentionPrecisionPolicy::Sage2Fp8
             | AttentionPrecisionPolicy::CkInt8
             | AttentionPrecisionPolicy::SolSparse
@@ -3291,14 +3339,24 @@ unsafe fn flash_attn_strided_out_dispatch(
             v_stride_s, out, o_stride_b, o_stride_s, ws_ptr, ws_cap, b, sq, skv, hq, hkv,
             head_dim, is_bf16, is_causal, stream,
         ) {
-            return Ok(());
+            return done(eff_policy.as_str());
         }
-        eff_policy = ctx.resolve_fallback_policy();
+        if require {
+            bail!("Required {} unavailable at step {}, block {:?} for {sq}x{skv}, width {head_dim}, scratch {ws_cap}", requested.as_str(), ctx.step_idx, current_attention_block_index());
+        }
+        if scheduled.is_some() {
+            eff_policy = opts.fallback_policy;
+            // A sparse token threshold must never suppress the dense fallback.
+            opts = AttentionOptions::from_policy(eff_policy);
+        } else {
+            eff_policy = ctx.resolve_fallback_policy();
+        }
         if ws_ptr.is_null()
             && matches!(
                 eff_policy,
                 AttentionPrecisionPolicy::Sage3NvFp4
                     | AttentionPrecisionPolicy::Sage2Fp8
+                    | AttentionPrecisionPolicy::SageInt8Fp8
                     | AttentionPrecisionPolicy::CkInt8
             )
         {
@@ -3311,6 +3369,40 @@ unsafe fn flash_attn_strided_out_dispatch(
     } else {
         LOWBIT_ATTN_MIN_SEQ
     };
+
+    if eff_policy == AttentionPrecisionPolicy::SageInt8Fp8 {
+        // The packed kernel uses signed 32-bit row offsets and vector stores.
+        let strides = [q_stride_s, k_stride_s, v_stride_s, o_stride_s];
+        if is_bf16
+            && !is_causal
+            && b == 1
+            && head_dim == 128
+            && hq == hkv
+            && (1..=16383).contains(&hq)
+            && sq == skv
+            && (quant_min..=i32::MAX as usize / 128).contains(&sq)
+            && strides.iter().all(|&s| {
+                s >= hq * 128 && s <= i32::MAX as usize / sq.next_multiple_of(128)
+            })
+        {
+            if let Some(launch) = active_kernel_vtable().dk_sage_int8_fp8 {
+                match launch(
+                    q, q_stride_s as i32, k, k_stride_s as i32, v, v_stride_s as i32, out,
+                    o_stride_s as i32, sq as i32, hq as i32, ws_ptr, ws_cap, stream,
+                ) {
+                    1 => {
+                        crate::trace::note("dk_sage_int8_fp8");
+                        return done(eff_policy.as_str());
+                    }
+                    0 => {}
+                    _ => bail!("sage_int8_fp8 CUDA launch failed"),
+                }
+            }
+        }
+        if !require {
+            eff_policy = AttentionPrecisionPolicy::AutoExact;
+        }
+    }
 
     if matches!(
         eff_policy,
@@ -3352,9 +3444,9 @@ unsafe fn flash_attn_strided_out_dispatch(
                     stream,
                 )
             {
-                return Ok(());
+                return done(Method::Sage3NvFp4.as_str());
             }
-            if is_bf16
+            if (!require || eff_policy == Method::Sage2Fp8) && is_bf16
                 && dk_fp8_pvskip_attn_bf16(
                     q,
                     q_stride_b as i64,
@@ -3387,18 +3479,18 @@ unsafe fn flash_attn_strided_out_dispatch(
                     stream,
                 )
             {
-                return Ok(());
+                return done(Method::Sage2Fp8.as_str());
             }
             // On Ampere (`sm_80..sm_86`, e.g. RTX 3090 / A100) where `FP8` Tensor Cores are absent,
             // fall back smoothly to `CkInt8` (`62.4 dB` INT8 Tensor Core attention) when non-causal!
-            if !is_causal
+            if !require && !is_causal
                 && try_run_ck_int8_chunked(
                     q, q_stride_b, q_stride_s, k, k_stride_b, k_stride_s, v, v_stride_b,
                     v_stride_s, out, o_stride_b, o_stride_s, ws_ptr, ws_cap, b, sq, skv, hq, hkv,
                     head_dim, is_bf16, stream,
                 )
             {
-                return Ok(());
+                return done(Method::CkInt8.as_str());
             }
         }
     }
@@ -3417,11 +3509,15 @@ unsafe fn flash_attn_strided_out_dispatch(
             o_stride_b, o_stride_s, ws_ptr, ws_cap, b, sq, skv, hq, hkv, head_dim, is_bf16, stream,
         )
     {
-        return Ok(());
+        return done(Method::CkInt8.as_str());
     }
 
-    if run_exact_attn_hierarchy(
+    if require && matches!(eff_policy, Method::CkInt8 | Method::SageInt8Fp8 | Method::Sage3NvFp4 | Method::Sage2Fp8) {
+        bail!("Required {} unavailable at step {}, block {:?} for {sq}x{skv}, width {head_dim}, scratch {ws_cap}", requested.as_str(), ctx.step_idx, current_attention_block_index());
+    }
+    if let Some(actual) = run_exact_attn_hierarchy(
         eff_policy,
+        require,
         q,
         q_stride_b,
         q_stride_s,
@@ -3444,7 +3540,7 @@ unsafe fn flash_attn_strided_out_dispatch(
         is_causal,
         stream,
     ) {
-        return Ok(());
+        return done(actual);
     }
 
     bail!(
@@ -4045,6 +4141,10 @@ mod tests {
             AttentionPrecisionPolicy::from_name("sage2_fp8").unwrap(),
             AttentionPrecisionPolicy::Sage2Fp8
         );
+        let mixed = AttentionPrecisionPolicy::from_name("sage_int8_fp8").unwrap();
+        assert_eq!(mixed, AttentionPrecisionPolicy::SageInt8Fp8);
+        assert_eq!(AttentionPrecisionPolicy::from_u8(mixed as u8), mixed);
+        assert_eq!(mixed.as_str(), "sage_int8_fp8");
         assert_eq!(
             AttentionPrecisionPolicy::from_name("sage3_nvfp4").unwrap(),
             AttentionPrecisionPolicy::Sage3NvFp4
