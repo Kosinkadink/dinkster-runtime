@@ -5455,25 +5455,31 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dk_managed_park_{}", std::process::id()));
         std::fs::create_dir(&dir)?;
         let (base, block) = write_four_blocks(&dir, [1.0, 2.0, 3.0, 4.0]);
-        // An adapter that adds three to every weight of the first block.
+        // Change both the first block (retained) and the last (reloaded).
         let adapter = dir.join("adapter.safetensors");
         dinkster_safetensors::write_f32_safetensors(&adapter, &[
             ("a.lora_A.weight", &[1, 1024], &[1.0; 1024]),
             ("a.lora_B.weight", &[1024, 1], &[3.0; 1024]),
+            ("d.lora_A.weight", &[1, 1024], &[1.0; 1024]),
+            ("d.lora_B.weight", &[1024, 1], &[5.0; 1024]),
         ])?;
 
         be.require_host_grants();
         assert!(be.open_managed_grant());
-        let (sites, mut model) = load_four_blocks(&be, &base, block)?;
+        // Allow a page per block so a streaming ring fits beside retained weights.
+        let (sites, mut model) = load_four_blocks(&be, &base, (32 << 20) - 4096)?;
         be.close_managed_grant();
-        let host = model.shared_host_weights().unwrap();
         let pool = dinkster_hal::HostRamPool::global();
         // Runs a call's pass under a grant and leaves the model as the call leaves it
         // when the host kept no copy of its blocks: all of it on the device and nowhere
         // else in memory. Returns what the pool holds then.
         let call = |model: &mut BlockStreamer, values: [f32; 4]| -> Result<usize> {
             assert!(be.open_managed_grant());
+            if !model.is_parked() && model.num_resident() < 4 {
+                drop(model.hold_resident()?);
+            }
             check_four_blocks(model, values)?;
+            let host = model.shared_host_weights().unwrap();
             host.evict_host_to_disk(usize::MAX);
             be.close_managed_grant();
             assert_eq!(host.held_host_bytes(), 0);
@@ -5505,14 +5511,49 @@ mod tests {
 
         assert!(be.open_managed_grant());
         model.register_static_lora_sites(sites);
-        let hook = AdapterHookSpec::new_bypass(&adapter, 1.0);
-        let merge = Some(StaticLoraStorageMode::OnArrival);
-        assert_eq!(model.apply_static_lora_merge(merge, &[hook], Some(&base))?, 1);
         be.close_managed_grant();
-        let held = call(&mut model, [4.0, 2.0, 3.0, 4.0])?;
-        assert!(model.park_to_pinned_host()? >= 4 * block);
-        left_without_host_memory(&model, held);
-        call(&mut model, [4.0, 2.0, 3.0, 4.0])?;
+        let partial = |model: &BlockStreamer| {
+            let before = model.mapped_vmm_bytes();
+            assert!(be.reclaim_vram(block, true) >= block);
+            assert!(model.mapped_vmm_bytes() <= before - block);
+            assert!((1..4).contains(&model.num_resident()));
+            assert!(model.resident_block_ptr(0).is_some());
+            assert!(model.resident_block_ptr(3).is_none());
+            assert_eq!(pool.stats().tier2_reload_events, 0);
+        };
+        call(&mut model, [1.0, 2.0, 3.0, 4.0])?;
+        partial(&model);
+        call(&mut model, [1.0, 2.0, 3.0, 4.0])?;
+
+        for (mode, strength, expected) in [
+            (StaticLoraStorageMode::OnArrival, 1.0, [4., 2., 3., 9.]),
+            (StaticLoraStorageMode::OnArrival, -1.0, [-2., 2., 3., -1.]),
+            (StaticLoraStorageMode::MergedHost, 2.0, [7., 2., 3., 14.]),
+        ] {
+            assert!(be.open_managed_grant());
+            let hook = AdapterHookSpec::new_bypass(&adapter, strength);
+            let matched = model.apply_static_lora_merge(Some(mode), &[hook], Some(&base))?;
+            assert_eq!(matched, 2);
+            be.close_managed_grant();
+            let held = call(&mut model, expected)?;
+            if matches!(mode, StaticLoraStorageMode::OnArrival) {
+                assert!(model.park_to_pinned_host()? >= 4 * block);
+                left_without_host_memory(&model, held);
+                call(&mut model, expected)?;
+            }
+            assert!(be.open_managed_grant());
+            partial(&model);
+            check_four_blocks(&mut model, expected)?;
+            be.close_managed_grant();
+            call(&mut model, expected)?;
+            partial(&model);
+            if strength != 1.0 {
+                assert!(be.open_managed_grant());
+                model.apply_static_lora_merge(None, &[], Some(&base))?;
+                be.close_managed_grant();
+                call(&mut model, [1., 2., 3., 4.])?;
+            }
+        }
 
         drop(model);
         std::fs::remove_dir_all(dir)?;
