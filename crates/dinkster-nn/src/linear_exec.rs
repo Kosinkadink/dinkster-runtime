@@ -238,6 +238,31 @@ pub unsafe fn exec_attention_bf16(
     )
 }
 
+/// Diagnostic: with `DK_MXFP8_DISPATCH` set, prints to stderr the first time an MXFP8
+/// layer of a shape multiplies rows natively or decoded, and every thousandth time after.
+/// `unsplit` is the row count the layer chose by: the call's own unless it is a share.
+fn note_mxfp8_dispatch(path: &'static str, rows: LinearRows, n: usize, k: usize) {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+    type Seen = BTreeMap<(&'static str, usize, usize, usize, usize), u64>;
+    static ON: OnceLock<bool> = OnceLock::new();
+    static SEEN: Mutex<Seen> = Mutex::new(BTreeMap::new());
+    if !*ON.get_or_init(|| std::env::var_os("DK_MXFP8_DISPATCH").is_some()) {
+        return;
+    }
+    let mut seen = SEEN.lock().unwrap();
+    let count = seen.entry((path, rows.rows, rows.unsplit, n, k)).or_insert(0);
+    *count += 1;
+    if *count == 1 || *count % 1000 == 0 {
+        eprintln!(
+            "mxfp8 dispatch: {path} rows={} unsplit={} last={} outputs={n} inputs={k} calls={count}",
+            rows.rows,
+            rows.unsplit,
+            if path == "native" { rows.rows & 31 } else { 0 },
+        );
+    }
+}
+
 /// Scratch workspace required by `exec_linear` when running INT8 or unfused input activations.
 pub struct LinearScratch {
     pub q_act_i8: *mut i8,    // [max_M, max_K]
@@ -3236,6 +3261,7 @@ unsafe fn exec_linear_rows(
                     scratch,
                     stream,
                 )? {
+                    note_mxfp8_dispatch("native", rows, n, k);
                     return apply_post_gemm_epilogue(
                         epi_dst as *const c_void,
                         m,
@@ -3309,6 +3335,7 @@ unsafe fn exec_linear_rows(
                 )?;
             }
 
+            note_mxfp8_dispatch(if ran_hw_mxfp8 { "native" } else { "decoded" }, rows, n, k);
             if !ran_hw_mxfp8 {
                 let tile_n = dequant_columns(m, k, n)?;
                 if tile_n == n {
