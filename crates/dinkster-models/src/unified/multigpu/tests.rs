@@ -1027,8 +1027,8 @@ fn cancelled_guidance_returns_resident_ranks_for_retry() -> Result<()> {
             Some(&cond),
             &[],
             &[],
-            |count, split, reason| {
-                assert_eq!((count, split, reason), (2, "guidance", ""));
+            |ranks, split, reason| {
+                assert_eq!((ranks, split, reason), (&[0, 1][..], "guidance", ""));
                 Ok(())
             },
         )
@@ -1120,7 +1120,7 @@ fn a_sequence_split_runs_with_the_controls_its_model_takes_and_no_others() -> Re
             &[],
             controls,
             |ranks, split, reason| {
-                chosen = Some((ranks, split.to_string(), reason.to_string()));
+                chosen = Some((ranks.len(), split.to_string(), reason.to_string()));
                 Ok(())
             },
         );
@@ -1142,14 +1142,20 @@ fn a_sequence_split_runs_with_the_controls_its_model_takes_and_no_others() -> Re
 /// is declined for the budget and never tried.
 #[test]
 fn a_sample_under_budgets_runs_the_split_and_the_ranks_its_plan_chose() -> Result<()> {
-    let mut group = engine(2)?;
-    group.family_kind = DiffusionFamilyKind::MiniMaxH3;
-    group.sequence_heads = H3_HEADS;
-    group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
-    group.secondary_per_t = (2, 1);
+    let group = |workers| -> Result<UniversalMultiGpuEngine> {
+        let mut group = engine(workers)?;
+        group.family_kind = DiffusionFamilyKind::MiniMaxH3;
+        group.sequence_heads = H3_HEADS;
+        group.media_desc = FamilyMediaDescriptor::minimax_h3_av();
+        group.secondary_per_t = (2, 1);
+        Ok(group)
+    };
+    let (mut pair, mut three) = (group(2)?, group(3)?);
     let cond = DiffusionConditioning::default();
-    // What a sample reported, and how many predictions each rank ran, by its index.
-    let mut sampled = |ranks: &[usize], granted: Option<&[usize]>, strategy: &str| {
+    // What a sample reported, with the places of the ranks that run among those it was
+    // handed, and how many predictions each rank ran, by its index.
+    type Engine = UniversalMultiGpuEngine;
+    let sample = |group: &mut Engine, ranks: &[usize], granted: Option<&[usize]>, strategy: &str| {
         let mut told = Vec::new();
         let result = group.sample_f32(
             ranks,
@@ -1166,7 +1172,7 @@ fn a_sample_under_budgets_runs_the_split_and_the_ranks_its_plan_chose() -> Resul
             &[],
             &[],
             |ranks, split, reason| {
-                told.push((ranks, split.to_string(), reason.to_string()));
+                told.push((ranks.to_vec(), split.to_string(), reason.to_string()));
                 Ok(())
             },
         );
@@ -1181,34 +1187,44 @@ fn a_sample_under_budgets_runs_the_split_and_the_ranks_its_plan_chose() -> Resul
         })?;
         result.map(|_| (told, ran))
     };
+    let mut sampled = |ranks: &[usize], granted: Option<&[usize]>, strategy: &str| {
+        sample(&mut pair, ranks, granted, strategy)
+    };
     let small = |device| format!("GPU {device}'s memory grant keeps too little of the model on it");
     let unlinked = "GPU 1 has no usable direct link to the GPUs before it";
-    let told = |ranks, split: &str, reason: &str| vec![(ranks, split.to_string(), reason.to_string())];
+    let told = |ranks: &[usize], split: &str, reason: &str| vec![(ranks.to_vec(), split.to_string(), reason.to_string())];
 
     // Granted alike less than the model, a preferred head split gives way to split CFG
     // for the grants, as its plan said. Granted the whole model, it is tried.
     let (reported, ran) = sampled(&[0, 1], Some(&[50, 50]), "sequence")?;
-    assert_eq!((reported, ran), (told(2, "guidance", &small(0)), vec![1, 1]));
+    assert_eq!((reported, ran), (told(&[0, 1], "guidance", &small(0)), vec![1, 1]));
     let (reported, _) = sampled(&[0, 1], Some(&[100, 100]), "sequence")?;
-    assert_eq!(reported, told(2, "guidance", unlinked));
+    assert_eq!(reported, told(&[0, 1], "guidance", unlinked));
     // A required head split and a call with no budgets are tried whatever is granted.
     let refused = sampled(&[0, 1], Some(&[50, 50]), "require:sequence").unwrap_err().to_string();
     assert!(refused.contains(unlinked), "{refused}");
     let (reported, _) = sampled(&[0, 1], None, "sequence")?;
-    assert_eq!(reported, told(2, "guidance", unlinked));
+    assert_eq!(reported, told(&[0, 1], "guidance", unlinked));
 
     // The rank that is granted less is left out, whichever place it was named at, and
     // the other runs both predictions.
     for (ranks, granted, alone) in [([0, 1], [50, 100], 1), ([0, 1], [100, 50], 0), ([1, 0], [50, 100], 0)] {
         let (reported, ran) = sampled(&ranks, Some(&granted), "auto")?;
         let left_out = usize::from(granted[0] == 100);
-        assert_eq!(reported, told(1, "single", &small(left_out)), "{ranks:?} {granted:?}");
+        assert_eq!(reported, told(&[1 - left_out], "single", &small(left_out)), "{ranks:?} {granted:?}");
         let mut expected = vec![0, 0];
         expected[alone] = 2;
         assert_eq!(ran, expected, "{ranks:?} {granted:?}");
     }
     // Without budgets both run one each, as before.
-    assert_eq!(sampled(&[0, 1], None, "auto")?, (told(2, "guidance", ""), vec![1, 1]));
+    assert_eq!(sampled(&[0, 1], None, "auto")?, (told(&[0, 1], "guidance", ""), vec![1, 1]));
+
+    // Of three ranks the two that are granted the model run one prediction each, also
+    // when the one left out is named between them.
+    let (reported, ran) = sample(&mut three, &[0, 1, 2], Some(&[50, 100, 100]), "auto")?;
+    assert_eq!((reported, ran), (told(&[1, 2], "guidance", &small(0)), vec![0, 1, 1]));
+    let (reported, ran) = sample(&mut three, &[2, 0, 1], Some(&[100, 50, 100]), "auto")?;
+    assert_eq!((reported, ran), (told(&[0, 2], "guidance", &small(1)), vec![0, 1, 1]));
     Ok(())
 }
 
@@ -1239,7 +1255,7 @@ fn a_sample_runs_on_the_ranks_it_names_and_no_others() -> Result<()> {
             &[],
             &slots,
             |ranks, _, _| {
-                count = ranks;
+                count = ranks.len();
                 Ok(())
             },
         ).map(|_| count)
@@ -1305,7 +1321,7 @@ fn cached_av_peers_only_prepare_and_run_when_auto_has_parallel_work() -> Result<
             layers.as_slice(),
             &[],
             |count, split, _| {
-                assert_eq!(count, if peer { 2 } else { 1 });
+                assert_eq!(count.len(), if peer { 2 } else { 1 });
                 assert_eq!(split, if !peer { "single" } else if length > 0 { "window" } else { "guidance" });
                 Ok(())
             },
@@ -1491,7 +1507,7 @@ fn block_sample(group: &mut UniversalMultiGpuEngine, strategy: &str, controls: &
         &[],
         controls,
         |ranks, split, reason| {
-            reported.push((ranks, split.to_string(), reason.to_string()));
+            reported.push((ranks.len(), split.to_string(), reason.to_string()));
             Ok(())
         },
     );

@@ -378,12 +378,14 @@ impl<T> Execution<T> {
                 let loaded = bound.held.loaded_from().first();
                 let weights = loaded.map(|loaded| (loaded.role, loaded.path.clone()));
                 // A device's limit is the budget its grant assigned it.
-                let limit = |&rank: &usize| bound.held.backends().get(rank).map(|device| device.vram_budget_bytes());
-                let limits: Option<Vec<usize>> = ranks.iter().map(limit).collect();
+                let limit = |&rank: &usize| {
+                    let device = bound.held.backends().get(rank).context("The call samples on a rank the model is not loaded on")?;
+                    Ok(device.vram_budget_bytes())
+                };
+                let limits = ranks.iter().map(limit).collect::<Result<Vec<usize>>>()?;
                 let engine = bound.held.run_on_ranks(&running, ranks)?;
                 running.authorize_sample(steps, sampler, latent)?;
-                let whole = running.whole_on_device()?;
-                let budgets = limits.map(|limits| GrantedBudgets { limits, whole });
+                let budgets = Some(GrantedBudgets { limits, whole: running.whole_on_device()? });
                 Ok(Sampling { running: Some(running), engine, weights, budgets })
             }
         }

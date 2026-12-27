@@ -5,7 +5,7 @@
 //! model and the sampler the universal diffusion engine. Nothing here takes a memory
 //! figure from the caller or reports one for it to plan with.
 
-use crate::sampling::{report_dispatch, DkDispatch};
+use crate::sampling::{report_sample_dispatch, DkDispatch};
 use crate::{
     cstr_to_str,
     host_admission::ConditioningStream,
@@ -87,7 +87,9 @@ unsafe fn conditioning(prompt: &DkQwenImagePrompt, width: usize) -> Result<Diffu
 /// Full denoise of one `[1, 16, height, width]` latent from seeded noise on the `simple`
 /// schedule, as KSampler runs it, on the `rank_count` ranks of the handle that `ranks`
 /// names, the first of them as its rank zero, or on the first of those that its split
-/// uses. `strategy` is the requested split. A `shift` above zero samples as the
+/// uses. Under a grant those are the ranks the grant's limits choose,
+/// which `dk_sampling_dispatched_ranks` names to the dispatch callback.
+/// `strategy` is the requested split. A `shift` above zero samples as the
 /// `ModelSamplingAuraFlow` node patches the model at that shift; zero samples with the
 /// model's own shift. `latent` receives the result in the VAE's own space. The
 /// cancellation probe may run on any sampling rank until the call returns.
@@ -216,7 +218,7 @@ pub unsafe extern "C" fn dk_qwen_image_sample_f32(
                 neg.as_ref(),
                 &[],
                 &[],
-                |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
+                |ranks, split, reason| report_sample_dispatch(dispatch, ranks, split, reason),
             )?;
             ensure!(
                 out.final_video_latent.len() == latent_len,

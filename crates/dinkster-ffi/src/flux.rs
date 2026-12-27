@@ -4,7 +4,7 @@
 //! `T5EncoderEngine`, the universal diffusion engine, and `AutoencoderKlEngine`. Nothing here
 //! takes a memory figure from the caller or reports one for it to plan with.
 
-use crate::sampling::{report_dispatch, DkDispatch};
+use crate::sampling::{report_sample_dispatch, DkDispatch};
 use crate::{
     assigned_backends, cstr_to_str, diffusion_handle, into_handle,
     host_admission::ConditioningStream,
@@ -228,7 +228,7 @@ unsafe fn sample(
                 neg.as_ref(),
                 &[],
                 &[],
-                |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
+                |ranks, split, reason| report_sample_dispatch(dispatch, ranks, split, reason),
             )?;
             ensure!(
                 out.final_video_latent.len() == latent_len,
@@ -247,7 +247,9 @@ unsafe fn sample(
 /// Full denoise of one `[1, 16, height, width]` latent from seeded noise on the `simple`
 /// schedule, as KSampler runs it, on the `rank_count` ranks of the handle that `ranks`
 /// names, the first of them as its rank zero, or on the first of those that its split
-/// uses. `strategy` is the requested split. `latent` receives the result in the VAE's
+/// uses. Under a grant those are the ranks the grant's limits choose,
+/// which `dk_sampling_dispatched_ranks` names to the dispatch callback.
+/// `strategy` is the requested split. `latent` receives the result in the VAE's
 /// own space. The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
 pub unsafe extern "C" fn dk_flux_sample_f32_v2(

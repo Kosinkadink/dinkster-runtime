@@ -5,8 +5,8 @@ samples on one device with room for the whole model. Later calls, each under a g
 its own that assigns each device a byte limit, sample with the `weights` strategy over
 both devices: by room, by requested shares, with the devices in either order, with
 limits too small for any cut, and again with another split. A preference for `weights`
-under limits too small for any cut has to run the split its plan chose instead, which
-`sampling_ranks` names from those limits. Required shares have to run their own cut or
+under limits too small for any cut has to run split CFG instead, which is also what
+`sampling_ranks` has to plan from those limits. Required shares have to run their own cut or
 fail, and preferred shares have to say when the devices' memory moved it. Every output
 is compared with the one-device output.
 
@@ -56,8 +56,6 @@ LIMITS_GIB = {
 # What the runtime says of shares whose cut the devices' memory moved, and of required
 # shares a device cannot hold.
 MOVED = "the shares ask for"
-# A call that has to run the split `sampling_ranks` plans from its devices' limits.
-PLANNED = object()
 UNHELD = "required share of the weights"
 
 
@@ -207,7 +205,7 @@ def main() -> None:
             ("weights, shares 3:1, small first", both, (small, large), "weights:3,1", "weights",
              False),
             ("weights required, too little", both, (short, short), "require:weights", None, False),
-            ("weights preferred, too little", both, (short, short), "weights", PLANNED, False),
+            ("weights preferred, too little", both, (short, short), "weights", "guidance", False),
             ("split CFG after weights", both, (capacity, capacity), "auto", "guidance", False),
             ("one device, whole again", (first,), (capacity,), "auto", "single", False),
         )
@@ -215,12 +213,6 @@ def main() -> None:
         reference: np.ndarray | None = None
         try:
             for label, assigned, limits, strategy, expected, keeps in calls:
-                if expected is PLANNED:
-                    shapes = list(latent.values()) if isinstance(latent, dict) else [latent]
-                    expected = runtime.sampling_ranks(
-                        weights, list(limits), schedule[0], conditioning["cfg"], shapes,
-                        strategy=strategy,
-                    ).split
                 if engine is not None and not keeps:
                     # A rank at rest holds nothing a later call's smaller limit refuses.
                     for rank in range(len(engine.backends)):
@@ -272,6 +264,14 @@ def main() -> None:
                     failures.append(f"{name}: {label} left ranges {record['weight_ranges']}")
                 if expected != "weights" and record["weight_ranges"]:
                     failures.append(f"{name}: {label} left ranges of a split it did not run")
+                if label == "weights preferred, too little":
+                    shapes = list(latent.values()) if isinstance(latent, dict) else [latent]
+                    planned = runtime.sampling_ranks(
+                        weights, list(limits), schedule[0], conditioning["cfg"], shapes,
+                        strategy=strategy,
+                    ).split
+                    if planned != ran:
+                        failures.append(f"{name}: {label} planned {planned} and ran {ran}")
                 # Required shares run their own cut or fail; a preference for shares that
                 # do not fit says that its cut moved.
                 moved = any(MOVED in plan["reason"] for plan in record["ran"])

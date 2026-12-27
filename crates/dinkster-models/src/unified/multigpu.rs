@@ -408,8 +408,8 @@ impl<'a, A: Fn(usize, usize) -> bool> Offer<'a, A> {
             None => self.outside(),
         };
         // No memory grant lets a split run without a link, so the link is the reason
-        // when a grant stands in the way as well. The sampler is given no budgets and
-        // names the link too.
+        // when a grant stands in the way as well. A sampler under no grant is given no
+        // budgets and names the link too.
         if linked < 2 && matches!(outside, Reason::PeerAccess { .. }) {
             return Err(outside);
         }
@@ -1229,7 +1229,10 @@ impl UniversalMultiGpuEngine {
 
     #[allow(clippy::too_many_arguments)]
     /// Samples on the `granted` ranks, or on those of them the split uses, in the order
-    /// they are named: the first that runs is the sample's rank zero.
+    /// they are named: the first that runs is the sample's rank zero. `on_dispatch` is told
+    /// the places in `granted` of the ranks that run, in that order, their split, and why
+    /// the requested split or some ranks are not used, with each device called by its
+    /// ordinal, as `dk_diffusion_sampling_devices` calls it when it is given ordinals.
     ///
     /// `budgets` say what the device of each granted rank may map, in that order, for a
     /// call whose devices were chosen from those budgets: the split and the ranks are
@@ -1250,7 +1253,7 @@ impl UniversalMultiGpuEngine {
         neg_cond: Option<&DiffusionConditioning>,
         window_layers: &[WindowPlanLayer],
         controls: &[ControlSlotSpec],
-        mut on_dispatch: impl FnMut(usize, &str, &str) -> Result<()>,
+        mut on_dispatch: impl FnMut(&[usize], &str, &str) -> Result<()>,
     ) -> Result<GuiderSampleResult> {
         for (file, _) in &self.adapters {
             file.verify()?;
@@ -1304,6 +1307,12 @@ impl UniversalMultiGpuEngine {
             // they were granted in: budgets can leave out a rank before one that runs.
             let left_out = (0..ranks.len()).filter(|place| !selection.devices.contains(place));
             let order: Vec<usize> = selection.devices.iter().copied().chain(left_out).collect();
+            // A device is called what its plan calls it, its ordinal. The ranks of one
+            // host device share an ordinal and are told apart by their places.
+            let reason = selection.reason_naming(|place| match backends[place].kind() {
+                dinkster_hal::BackendKind::Cpu => place,
+                _ => backends[place].device_ordinal(),
+            });
             let backends: Vec<_> = order.iter().map(|&place| backends[place].clone()).collect();
             let granted: Vec<usize> = order.iter().map(|&place| granted[place]).collect();
             let mut lent: Vec<_> = ranks.iter_mut().map(|r| Some(r.model.as_mut())).collect();
@@ -1315,7 +1324,6 @@ impl UniversalMultiGpuEngine {
             }
             models.truncate(selection.ranks());
             let stages = models.len();
-            let reason = selection.reason();
             // A weights split is reported once a prediction has run over its cut, or
             // when it is given up: until then nothing says what the sample runs. It is
             // reported again when that no longer holds: a later prediction moved the cut
@@ -1324,7 +1332,7 @@ impl UniversalMultiGpuEngine {
             let mut dispatch = |ranks: usize, split: &'static str, reason: String| -> Result<()> {
                 let saying = (ranks, split, reason);
                 if told.as_ref() != Some(&saying) {
-                    on_dispatch(saying.0, saying.1, &saying.2)?;
+                    on_dispatch(&order[..saying.0], saying.1, &saying.2)?;
                     told = Some(saying);
                 }
                 Ok(())

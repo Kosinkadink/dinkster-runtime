@@ -320,6 +320,45 @@ pub(crate) fn report_dispatch(
 }
 
 thread_local! {
+    /// The places a sample's latest dispatch report on this thread names.
+    static DISPATCHED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reports a sample's dispatch: `places` are the places, among the ranks the sample was
+/// handed, of the ranks that run, in rank order. The callback is told how many there
+/// are and reads which with `dk_sampling_dispatched_ranks`.
+pub(crate) fn report_sample_dispatch(
+    dispatch: Option<DkDispatch>,
+    places: &[usize],
+    split: &str,
+    reason: &str,
+) -> Result<()> {
+    DISPATCHED.with(|kept| kept.replace(places.to_vec()));
+    report_dispatch(dispatch, places.len(), split, reason)
+}
+
+/// The ranks that the dispatch report being made on the calling thread names: their
+/// places among the ranks the sample was handed, in rank order. `places` has room for
+/// `capacity` entries, and at most that many are written. Returns how many ranks there
+/// are. A sample that is handed a rank whose grant keeps too little of the model on it
+/// runs on the others, which need not be the first it was handed. Outside a sample's
+/// dispatch callback this gives the places of the last such report on the thread.
+///
+/// # Safety
+///
+/// `places` is null or has room for `capacity` entries.
+#[no_mangle]
+pub unsafe extern "C" fn dk_sampling_dispatched_ranks(places: *mut usize, capacity: usize) -> usize {
+    DISPATCHED.with(|kept| {
+        let kept = kept.borrow();
+        if !places.is_null() {
+            std::ptr::copy_nonoverlapping(kept.as_ptr(), places, kept.len().min(capacity));
+        }
+        kept.len()
+    })
+}
+
+thread_local! {
     /// The handle and the block ranges of the weights split that this thread's last
     /// sampling call ran to its end, when it ran one.
     static WEIGHT_RANGES: std::cell::RefCell<Option<(usize, dinkster_models::unified::BlockRanges)>> =
@@ -696,7 +735,7 @@ unsafe fn sample_conditioned_av(
     audio_len: usize,
     cancelled: Option<extern "C" fn() -> bool>,
     progress: Option<extern "C" fn(usize, usize) -> bool>,
-    dispatch: impl FnMut(usize, &str, &str) -> Result<()>,
+    dispatch: impl FnMut(&[usize], &str, &str) -> Result<()>,
 ) -> i32 {
     let result = dinkster_hal::with_cancel_probe(cancelled, || -> Result<()> {
         forget_weight_ranges();
@@ -1243,6 +1282,8 @@ mod conditioning_tests {
 /// Full denoise with optional clean channel-major prefixes. Lengths are in f32 elements.
 /// The sample runs on the `rank_count` ranks of the handle that `ranks` names, the
 /// first of them as its rank zero, or on the first of those that its split uses.
+/// Under a grant those are the ranks the grant's limits choose,
+/// which `dk_sampling_dispatched_ranks` names to the dispatch callback.
 /// The cancellation probe may run on any sampling rank until the call returns.
 #[no_mangle]
 pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
@@ -1309,7 +1350,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v11(
         audio_len,
         cancelled,
         progress,
-        |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
+        |ranks, split, reason| report_sample_dispatch(dispatch, ranks, split, reason),
     )
 }
 
@@ -1356,7 +1397,7 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v12(
         cfg, sampler, attention, strategy, windows, positive, negative, guides, guide_count,
         controls, control_count, video_prefix, video_prefix_len, audio_prefix, audio_prefix_len,
         frames, height, width, audio_frames, video, video_len, audio, audio_len, cancelled, progress,
-        |ranks, split, reason| report_dispatch(dispatch, ranks, split, reason),
+        |ranks, split, reason| report_sample_dispatch(dispatch, ranks, split, reason),
     )
 }
 
@@ -1430,6 +1471,8 @@ pub unsafe extern "C" fn dk_sample_conditioned_av_f32_with_events_v10(
         |ranks, split, _| {
             // This callback takes no reason, so a report that differs only in its
             // reason would repeat the one before it.
+            DISPATCHED.with(|kept| kept.replace(ranks.to_vec()));
+            let ranks = ranks.len();
             if told == Some((ranks, split.to_owned())) {
                 return Ok(());
             }

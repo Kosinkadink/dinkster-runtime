@@ -876,6 +876,8 @@ def _get_ffi() -> ctypes.CDLL:
     sizes = ctypes.POINTER(ctypes.c_size_t)
     lib.dk_diffusion_weight_ranges.argtypes = [ctypes.c_void_p, sizes, sizes, sizes, ctypes.c_size_t]
     lib.dk_diffusion_weight_ranges.restype = ctypes.c_size_t
+    lib.dk_sampling_dispatched_ranks.argtypes = [sizes, ctypes.c_size_t]
+    lib.dk_sampling_dispatched_ranks.restype = ctypes.c_size_t
     lib.dk_text_encoder_devices.argtypes = lib.dk_diffusion_sampling_devices.argtypes
     lib.dk_text_encoder_devices.restype = ctypes.c_size_t
     floats = ctypes.POINTER(ctypes.c_float)
@@ -5666,10 +5668,16 @@ class _SampleEvents:
         self.progress = _STEP_PROGRESS() if progress is None else _STEP_PROGRESS(
             lambda step, total: report(lambda: progress(step, total))
         )
-        # A sampler takes the first of the devices it is granted.
+        def devices(ranks: int) -> tuple[int, ...]:
+            # The ranks that run are the first the sample was handed unless its grant's
+            # limits chose others.
+            places = (ctypes.c_size_t * ranks)()
+            count = _get_ffi().dk_sampling_dispatched_ranks(places, ranks)
+            return tuple(places[:count])
+
         self.dispatch = _DISPATCH() if dispatch is None else _DISPATCH(
             lambda ranks, split, reason: report(
-                lambda: dispatch(RankPlan(ranks, split.decode(), reason.decode(), tuple(range(ranks))))
+                lambda: dispatch(RankPlan(ranks, split.decode(), reason.decode(), devices(ranks)))
             )
         )
 
@@ -6054,7 +6062,9 @@ class DinksterDiffusionSampler(_DiffusionRanks, _AssignedDiffusionEngine):
         split from `strategy`, takes the first of those ranks the split uses, and
         reports its choice to `dispatch`, again when a later prediction of a preferred
         weights split moves its cut or leaves it no cut and the sample goes on with one
-        device.
+        device. Under a grant those
+        are the ranks the grant's limits choose; `dispatch` is told their places among the
+        devices the sample was handed.
         """
         if min(frames, height, width, audio_frames) < 1 or not 0 <= seed < 2**64:
             raise ValueError("Expected positive latent dimensions and a uint64 seed")

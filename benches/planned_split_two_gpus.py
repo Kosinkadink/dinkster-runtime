@@ -6,8 +6,10 @@ strategy string. The split the sampler reports has to be the planned one: a pref
 head split (`sequence`) that the plan gives up for memory, on devices that are granted
 alike less than the whole model, has to run as split CFG. With whole grants, and when
 it is required, the head split runs. A call that hands the sampler a device its plan
-left out, granted less than the other, has to run on the other alone. Every output is
-compared with one device.
+left out, granted less than the other, has to run on the other alone, in whichever order
+the two are handed over. The sampler has to report the places of the ranks that ran
+among the devices it was handed and the reason its plan gave. Every output is compared
+with one device.
 
 The head splits at low grants run before any split CFG at low grants: in the other
 order the head split does not finish (Kosinkadink/comfy-vibe-station#2911).
@@ -57,7 +59,8 @@ class Timed:
     def record(self) -> dict[str, Any]:
         steps = [b - a for a, b in itertools.pairwise(self.marks)]
         return {
-            "ran": [{"ranks": p.ranks, "split": p.split, "reason": p.reason} for p in self.plans],
+            "ran": [{"ranks": p.ranks, "split": p.split, "reason": p.reason, "devices": list(p.devices)}
+                    for p in self.plans],
             # The first step also places weights and builds kernels.
             "step_seconds": round(statistics.median(steps), 4) if steps else None,
         }
@@ -131,20 +134,23 @@ def main() -> None:
                 backend.close()
     else:
         both = [runtime.DinksterBackend(device_ordinal=o, budget_gib=capacity / GIB) for o in (0, 1)]
-        # label, the limit of each device, strategy, the split the plan has to choose,
-        # and whether the sampler is handed every device instead of the planned ones.
+        # label, the limit of each device by its ordinal, strategy, the split the plan
+        # has to choose, and the ordinals of the devices the sampler is handed, in rank
+        # order, when it is handed every device instead of the planned ones.
         calls = (
-            ("one device, whole", (capacity,), "auto", "single", False),
-            ("head split required, low equal grants", (low, low), "require:sequence", "sequence", False),
-            ("head split preferred, whole grants", (capacity, capacity), "sequence", "sequence", False),
-            ("split CFG, low equal grants", (low, low), "auto", "guidance", False),
-            ("head split preferred, low equal grants", (low, low), "sequence", "guidance", False),
+            ("one device, whole", (capacity,), "auto", "single", None),
+            ("head split required, low equal grants", (low, low), "require:sequence", "sequence", None),
+            ("head split preferred, whole grants", (capacity, capacity), "sequence", "sequence", None),
+            ("split CFG, low equal grants", (low, low), "auto", "guidance", None),
+            ("head split preferred, low equal grants", (low, low), "sequence", "guidance", None),
             ("split CFG, low then whole grant, both devices handed over", (low, capacity), "auto",
-             "single", True),
+             "single", (0, 1)),
+            ("split CFG, whole then low grant, both devices handed over, second first",
+             (capacity, low), "auto", "single", (1, 0)),
         )
         engine: Any = None
         try:
-            for label, limits, strategy, expected, every in calls:
+            for label, limits, strategy, expected, handed in calls:
                 if engine is not None:
                     # A rank at rest holds nothing a later call's smaller limit refuses.
                     for rank in range(len(engine.backends)):
@@ -152,7 +158,7 @@ def main() -> None:
                 plan = runtime.sampling_ranks(
                     weights, list(limits), steps, cfg, list(latent.values()), strategy=strategy,
                 )
-                assigned = both[: len(limits)] if every else [both[place] for place in plan.devices]
+                assigned = [both[ordinal] for ordinal in (handed or plan.devices)]
                 record: dict[str, Any] = {
                     "call": label, "strategy": strategy,
                     "limits_gib": [round(limit / GIB, 2) for limit in limits],
@@ -184,8 +190,14 @@ def main() -> None:
                 # A rank that ran holds weights on its device; one left out holds none.
                 mapped = [place for place, held in enumerate(record["mapped_gib_by_rank"]) if held]
                 ran_on = [engine.backends[place].device_ordinal for place in mapped]
-                if every and ran_on != list(plan.devices):
+                if handed and ran_on != list(plan.devices):
                     failures.append(f"{label} planned devices {plan.devices} and ran on {ran_on}")
+                # The sampler names the ranks that run by their places among the devices
+                # it was handed, and a device in its reason by its ordinal, as the plan.
+                told = record["ran"][-1]
+                places = [list(handed or plan.devices).index(ordinal) for ordinal in plan.devices]
+                if told["devices"] != places or told["reason"] != plan.reason:
+                    failures.append(f"{label} planned {plan} and reported {told}")
                 if record["max_abs_difference"]:
                     failures.append(f"{label} differs from one device")
         finally:
