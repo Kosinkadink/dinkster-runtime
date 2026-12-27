@@ -16,6 +16,11 @@ after four steps. The bench records how close each Ring output is and fails only
 split needs a direct link between the devices; without one a required split is refused
 and this bench fails.
 
+A checkpoint whose FP8 layers store no activation scale, as the `fp8_e4m3fn` files do,
+gets no sequence split: each device would round activations by the tokens it holds. For
+such a checkpoint every required sequence split has to be refused with that reason, and
+every preferred one has to run without a sequence split and equal one device.
+
 Each call prints one JSON line: what the runtime reported it ran, what each rank maps on
 its device, what the host holds of the sampler's weights, and the time of the sample and
 of its steps.
@@ -50,6 +55,8 @@ GIB = 1 << 30
 MODELS = ("minimax_h3", "flux1", "wan", "qwen_image")
 # The cosine with the one-device output below which a Ring sample counts as a wrong split.
 RING_COSINE = 0.5
+# What the runtime says of a checkpoint it gives no sequence split.
+ROUNDS_BY_SHARE = "FP8 layers round activations by the tokens a GPU holds"
 
 
 class Timed:
@@ -229,7 +236,16 @@ def main() -> None:
                         runtime.host_weight_bytes_by_model([engine])[0] / GIB, 3
                     )
                 ran = record["ran"][-1]["split"] if record["ran"] else None
-                if out is None:
+                # The checkpoint gets no sequence split: a required one is refused and
+                # a preferred one runs the sample another way, which equals one device.
+                said = [record.get("error", "")] + [p["reason"] for p in record["ran"]]
+                declined = any(ROUNDS_BY_SHARE in reason for reason in said)
+                record["sequence_split_declined"] = declined
+                if declined:
+                    equal, expected = True, ran if out is not None else None
+                if out is None and declined:
+                    ran = None
+                elif out is None:
                     failures.append(f"{name}: {label} failed with {record.get('error')}")
                 else:
                     reference = out if reference is None else reference
