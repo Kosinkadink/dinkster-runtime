@@ -438,6 +438,7 @@ fn plan_ranks(sample: PlannedSample) -> Result<Planned> {
     let request = RankRequest {
         requested: SamplingStrategy::parse(sample.strategy)?,
         sequence_heads: traits.sequence_heads,
+        rounds_by_share: traits.rounds_by_share,
         steps,
         cfg,
         has_negative: runs_negative(cfg),
@@ -550,7 +551,13 @@ pub unsafe extern "C" fn dk_h3_sampling_ranks_v2(
         let media = dinkster_nn::window_plan::FamilyMediaDescriptor::minimax_h3_av();
         let sequence_heads = Some(dinkster_models::minimax_h3::NUM_HEADS);
         let planned = plan_ranks(PlannedSample {
-            traits: SamplingTraits { family, media, sequence_heads, controlled },
+            traits: SamplingTraits {
+                family,
+                media,
+                sequence_heads,
+                rounds_by_share: false,
+                controlled,
+            },
             shape: DiffusionTensorShape::bcfhw(1, 24, frames, height, width),
             secondary: audio_frames,
             windows,

@@ -773,9 +773,10 @@ impl FluxEngine {
     }
 
     /// What is read of the checkpoint at `path` to plan a sample before it is loaded,
-    /// from one opening of it: `host_weight_capacity` and `num_heads`, the heads a
-    /// sequence split divides among ranks. Every Flux variant has heads of 128.
-    pub fn host_plan(path: &Path) -> Result<((usize, usize, usize), usize)> {
+    /// from one opening of it: `host_weight_capacity`, `num_heads`, the heads a sequence
+    /// split divides among ranks, and whether its ranks round by the rows each holds
+    /// (`dinkster_nn::rounds_activations_by_call`). Every Flux variant has heads of 128.
+    pub fn host_plan(path: &Path) -> Result<((usize, usize, usize), usize, bool)> {
         let st = SafetensorsFile::open(path)?;
         let pfx = detect_flux_prefix(&st)?;
         let heads = st.meta(&format!("{pfx}img_in.weight"))?.shape[0] / 128;
@@ -786,7 +787,8 @@ impl FluxEngine {
         let caps = block_capacities(&st, pfx, depth_double, depth_single, no_block_mod, yak_mlp)?;
         let (total, streamed, largest) = crate::host_layout::decoder_capacity(&caps);
         let stem = crate::host_layout::mapped_blocks(&[stem_head_capacity(&st, pfx)?]);
-        Ok(((stem + total, streamed, largest), heads))
+        let by_share = dinkster_nn::rounds_activations_by_call(&st)?;
+        Ok(((stem + total, streamed, largest), heads, by_share))
     }
 
     pub fn from_archive(backend: &Arc<CudaBackend>, st: &SafetensorsFile) -> Result<Self> {
