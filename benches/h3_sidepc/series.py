@@ -62,7 +62,14 @@ with open(tag + "-gpu.csv", "x") as f:
         if "-first-" in tag:
             assert "ck2" not in tag
             monitor = subprocess.Popen(
-                [sys.executable, "-I", "-B", scripts / "residency.py", tag],
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    scripts / "residency.py",
+                    tag,
+                    str(os.getpid()),
+                ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
             )

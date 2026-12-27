@@ -43,7 +43,8 @@ def listen():
 
 threading.Thread(target=listen, daemon=True).start()
 root = Path.cwd() / "managed-h3full/installation/builds"
-driver = os.getppid()
+# A Windows virtualenv launcher can sit between this monitor and the series driver.
+driver = int(sys.argv[2])
 info = PerformanceInfo()
 with open(sys.argv[1] + "-memory.csv", "x", newline="", buffering=1) as f:
     w = csv.writer(f)
