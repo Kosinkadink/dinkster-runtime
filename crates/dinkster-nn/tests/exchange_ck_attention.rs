@@ -251,6 +251,14 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
             // The exact exchange of the same ranks is nearer still: INT8 ran.
             let bf16 = divided(&backends, config, &rows)?;
             assert!(apart(&bf16, &exact) < 0.5 * from_exact, "{heads} by {ring} ranks");
+            // A sample that names the method without a schedule gets it in Ring as it
+            // does on one rank.
+            let named = {
+                let step = AttentionStepContext::new(AttentionPrecisionPolicy::CkInt8, 0, 1);
+                let _installed = step.install();
+                divided(&backends, config, &rows)?
+            };
+            assert_eq!(named, split, "{heads} by {ring} ranks, the method named without a schedule");
             // Ranks without peer access pass keys and values through host memory and
             // attend over the same rows.
             if heads == 1 {
