@@ -7,7 +7,7 @@ fn request(requested: &str, heads: Option<usize>, cfg: f32) -> RankRequest<'stat
     RankRequest {
         requested: SamplingStrategy::parse(requested).unwrap(),
         sequence_heads: heads,
-        rounds_by_share: false,
+        share_rounding: None,
         steps: 3,
         cfg,
         has_negative: true,
@@ -161,20 +161,49 @@ fn a_sequence_split_runs_on_request_over_linked_ranks_that_share_the_heads() {
     // A checkpoint whose ranks would each round on a scale of their own gets no sequence
     // split, whatever the devices: a preference runs what the sample otherwise would and
     // says why, and a requirement fails. Its other splits are as any checkpoint's.
-    let rounding = |split, cfg| RankRequest { rounds_by_share: true, ..request(split, H3_HEADS, cfg) };
+    let rounding = |kind, split, cfg| RankRequest {
+        share_rounding: Some(kind),
+        ..request(split, H3_HEADS, cfg)
+    };
+    let refused = |split, cfg| rounding(ShareRounding::Refused, split, cfg);
     let rounds = "this checkpoint's FP8 layers round activations by the tokens a GPU holds, \
                   which a sequence split would change";
     assert_eq!(
-        chosen(&rounding("sequence", 1.0), 2, all),
+        chosen(&refused("sequence", 1.0), 2, all),
         ("single", 1, format!("{rounds}; each step needs one prediction"))
     );
     assert_eq!(
-        chosen(&rounding("ring", 2.0), 4, unlinked),
+        chosen(&refused("ring", 2.0), 4, unlinked),
         ("guidance", 2, format!("{rounds}; split CFG uses two GPUs"))
     );
-    let required = select_ranks(&rounding("require:sequence", 1.0), 2, None, all).unwrap_err();
+    let required = select_ranks(&refused("require:sequence", 1.0), 2, None, all).unwrap_err();
     assert_eq!(required.to_string(), format!("Cannot run required GPU strategy sequence: {rounds}"));
-    assert_eq!(chosen(&rounding("guidance", 2.0), 2, all), ("guidance", 2, String::new()));
+    assert_eq!(chosen(&refused("guidance", 2.0), 2, all), ("guidance", 2, String::new()));
+
+    // A model whose head split is known from decoded samples runs it on request, preferred
+    // or required, and says what the ranks do, beside whatever limits the devices. Ring
+    // is refused it as above, and nothing is said of a split that is not a sequence split.
+    let shown = |split, cfg| rounding(ShareRounding::HeadSplitReported, split, cfg);
+    let notice = "each GPU scales this checkpoint's FP8 activations by the tokens it holds, \
+                  so the output can differ from the one-GPU output, most at few steps";
+    assert_eq!(chosen(&shown("sequence", 1.0), 2, all), ("sequence", 2, notice.into()));
+    assert_eq!(chosen(&shown("require:sequence", 1.0), 2, all), ("sequence", 2, notice.into()));
+    assert_eq!(
+        chosen(&shown("sequence", 1.0), 3, all),
+        ("sequence", 2, format!("56 attention heads do not divide among 3 GPUs; {notice}"))
+    );
+    assert_eq!(
+        chosen(&shown("ring", 1.0), 2, all),
+        ("single", 1, format!("{rounds}; each step needs one prediction"))
+    );
+    let required = select_ranks(&shown("require:ring", 1.0), 2, None, all).unwrap_err();
+    assert_eq!(required.to_string(), format!("Cannot run required GPU strategy ring: {rounds}"));
+    assert_eq!(
+        chosen(&shown("sequence", 1.0), 2, unlinked),
+        ("single", 1, "GPU 1 has no usable direct link to the GPUs before it; each step needs one prediction".into())
+    );
+    assert_eq!(chosen(&shown("guidance", 2.0), 2, all), ("guidance", 2, String::new()));
+    assert_eq!(chosen(&shown("auto", 2.0), 2, all), ("guidance", 2, String::new()));
 
     let controlled = RankRequest { controlled: true, ..request("ring", H3_HEADS, 2.0) };
     assert_eq!(
@@ -808,7 +837,7 @@ fn engine(workers: usize) -> Result<UniversalMultiGpuEngine> {
         adapters: Vec::new(),
         family_kind: DiffusionFamilyKind::Flux1,
         sequence_heads: None,
-        rounds_by_share: false,
+        share_rounding: None,
         media_desc: FamilyMediaDescriptor::flux_mmdit(),
         in_channels: 2,
         out_channels: 2,
