@@ -288,7 +288,7 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
     {
         return Ok(());
     }
-    let backends = (0..4)
+    let backends = (0..5)
         .map(|_| CudaBackend::new_on_device(0, 1 << 30))
         .collect::<Result<Vec<_>>>()?;
     const CK: &str = r#"{"dense":"ck_int8"}"#;
@@ -374,6 +374,22 @@ fn an_exchange_runs_the_int8_attention_a_schedule_asks_for() -> Result<()> {
                 assert!(refused.to_string().contains("a head split needs one"), "{refused}");
             }
         }
+    }
+
+    // Five ranks on one device have more streams than the driver has queues for work
+    // that waits for an event, so two ranks share a queue, where work runs in the order
+    // it was queued. A rank that queued a later step's keys behind a meeting would hold
+    // back the peer whose keys for the current step that meeting waits for, over direct
+    // links as through host memory.
+    let rows = Rows::new(5 * 1024);
+    let whole = one_rank(&backends[0], &rows)?;
+    for (packed, bound) in [(false, 0.01), (true, 0.1)] {
+        let config = Usp2dConfig::new(1, 5, packed)?;
+        let direct = divided(&backends, config, &rows)?;
+        let ring = apart(&direct, &whole);
+        assert!(ring < bound, "five ranks, FP8 {packed}: {ring} from one rank");
+        let hosted = divided_over(Link::Host, &backends, config.through_host_memory()?, &rows)?;
+        assert_eq!(hosted, direct, "five ranks through host memory, FP8 {packed}");
     }
 
     // Ring weighs what a rank found over part of the keys by the sum of that part's

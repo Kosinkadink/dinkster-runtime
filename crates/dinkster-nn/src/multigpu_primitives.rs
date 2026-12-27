@@ -1366,6 +1366,8 @@ pub struct Usp2dAttentionContext<'a> {
     pub u_attn_bf16: *mut c_void,
     /// The first of the four slots of `Usp2dScratchLayout::off_kv_local`.
     kv_local: Option<(*mut u8, usize)>,
+    /// Whether the rank waits on the host for each meeting. See `met`.
+    waits_for_meetings: bool,
     ring_events: Option<(GpuEvent, GpuEvent)>,
     /// The tokens at the start of each rank's share that are of the first of two
     /// streams, when keys are handed over in the order of the streams.
@@ -1394,6 +1396,11 @@ impl<'a> Usp2dAttentionContext<'a> {
         if cfg.through_host && layout.kv_slot_bytes == 0 {
             bail!("Ring through host memory was given scratch planned without its key and value slots");
         }
+        // Ring queues work behind events, and ranks whose work the driver runs through
+        // the same queues must not queue past a meeting. See `met`.
+        let devices: Vec<usize> = clique.backends().iter().map(|backend| backend.device_ordinal()).collect();
+        let share_a_device = (1..devices.len()).any(|rank| devices[..rank].contains(&devices[rank]));
+        let waits_for_meetings = cfg.ring_degree > 1 && (cfg.through_host || share_a_device);
         let ring_events = if cfg.ring_degree > 1 {
             Some((
                 GpuEvent::new_on(lane_backend)?,
@@ -1418,6 +1425,7 @@ impl<'a> Usp2dAttentionContext<'a> {
                 kv_local: cfg
                     .through_host
                     .then(|| (ws_base.add(layout.off_kv_local), layout.kv_slot_bytes)),
+                waits_for_meetings,
                 ring_events,
                 prefixes: None,
             })
@@ -1473,6 +1481,30 @@ impl<'a> Usp2dAttentionContext<'a> {
             Some((slots, bytes)) => unsafe { slots.add((region_idx - 1) * bytes).cast() },
             None => self.peer_region(self.rank, region_idx),
         }
+    }
+
+    /// Called once this rank has queued a meeting. A rank of a Ring that passes keys and
+    /// values through host memory, or that shares its device with another rank, waits
+    /// here, on the host, until the meeting has happened, so that nothing it queues
+    /// afterwards waits for a peer.
+    ///
+    /// The driver runs work that waits for another stream's event through a few queues
+    /// that every stream of a device shares: four for copies to host memory, four for
+    /// copies from it, eight for kernels and copies within the device. Work that waits
+    /// in a queue holds back all work behind it, whichever stream that is from
+    /// (`benches/streams_behind_event.cu`). Each step of a Ring queues its transfer of
+    /// keys and values behind an event. A rank that queued its whole pass ahead would
+    /// leave a later step's transfer waiting for a meeting. A peer whose transfer for
+    /// the current step came behind that one could not finish the step, the meeting
+    /// would never happen, and no rank would move.
+    ///
+    /// Ranks on devices of their own that exchange over direct links queue ahead.
+    /// Whether devices share these queues is not measured.
+    fn met(&self) -> Result<()> {
+        if self.waits_for_meetings {
+            self.lane_backend.sync_compute()?;
+        }
+        Ok(())
     }
 }
 
@@ -1669,6 +1701,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             world_size as i32,
             stream,
         );
+        uc.met()?;
         if uc.cfg.p2p_fp8 {
             dk_p2p_unpack_fp8_to_bf16_checked(
                 uc.peer_region(uc.rank, 7),
@@ -1683,6 +1716,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             );
             // Ring receives reuse region 7 after all ranks unpack their values.
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            uc.met()?;
         }
         (
             uc.peer_region(uc.rank, 0) as *const c_void,
@@ -1717,6 +1751,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             stream,
         );
         dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+        uc.met()?;
         (q, q_stride_b, q_stride_s)
     };
 
@@ -1994,6 +2029,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                     world_size as i32,
                     stream,
                 );
+                uc.met()?;
                 if uc.kv_local.is_some() && !uc.cfg.p2p_fp8 {
                     // What the rank before sent has arrived in host memory: bring it
                     // onto this device before the next step attends over it.
@@ -2046,6 +2082,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                             world_size as i32,
                             stream,
                         );
+                        uc.met()?;
                     }
                 }
             }
@@ -2075,6 +2112,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                 stream,
             );
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            uc.met()?;
             let my_out = uc.peer_region(uc.rank, out_slot);
             if out != my_out {
                 dk_copy_2d_strided_bf16(
@@ -2103,6 +2141,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                 stream,
             );
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            uc.met()?;
             dk_p2p_unpack_fp8_to_bf16_checked(
                 uc.peer_region(uc.rank, 5),
                 out,
@@ -2116,6 +2155,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             );
             // Finish reading the output before peers reuse the workspace.
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            uc.met()?;
         }
     }
     Ok(())

@@ -3018,16 +3018,17 @@ impl MiniMaxH3Model {
 
     /// The host layout of the checkpoint at `path` run with `adapters`, with nothing on a
     /// device, and the timestep rows a call that samples `schedule` computes. With it,
-    /// from the same opening, whether the ranks of a sequence split round by the rows
-    /// each holds (`dinkster_nn::rounds_activations_by_call`).
+    /// from the same opening, what a sequence split does if its ranks round by the rows
+    /// each holds.
     pub fn host_demand(
         path: &Path,
         adapters: &[PathBuf],
         schedule: Option<SampleSchedule>,
-    ) -> Result<(HostDemand, bool)> {
+    ) -> Result<(HostDemand, Option<crate::unified::ShareRounding>)> {
         use crate::host_layout::mapped_blocks;
         let st = SafetensorsFile::open(path)?;
-        let by_share = dinkster_nn::rounds_activations_by_call(&st)?;
+        let family = crate::unified::DiffusionFamilyKind::MiniMaxH3;
+        let by_share = crate::unified::ShareRounding::of(&st, family)?;
         let archives = adapters.iter().map(|p| LoraArchive::open(p, 1.0)).collect::<Result<Vec<_>>>()?;
         let mut matched = vec![false; archives.len()];
         let mut ranks = Vec::with_capacity(archives.len());

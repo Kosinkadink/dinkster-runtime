@@ -67,6 +67,24 @@ __device__ unsigned unpack(const uint8_t *src) {
     return __byte_perm((w << 4) & 0xf0f0, w & 0xf0f0, 0x5140);
 }
 
+__device__ __forceinline__ void dot32(int *acc, const int *a, unsigned lo, unsigned hi) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+r"(acc[0]), "+r"(acc[1]), "+r"(acc[2]), "+r"(acc[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi));
+#endif
+}
+
+__device__ __forceinline__ half add_group(int acc, half weight, half activation, half sum) {
+    // Keep the integer dot in half range. Restore the remaining factor of 64
+    // only after accumulating all groups in FP16.
+    half dot = __float2half_rn(float(acc) / 1024.f);
+    return __hfma(__hmul(dot, weight), activation, sum);
+}
+
+__device__ __forceinline__ void finish(TelaW4A8 p, int row, int col, half sum[4][4]);
+
 __global__ void multiply(TelaW4A8 p) {
 #if __CUDA_ARCH__ >= 800
     int lane = threadIdx.x % 32, row = blockIdx.y * 16, col = blockIdx.x * 128 + (threadIdx.x / 32) * 32;
@@ -91,10 +109,7 @@ __global__ void multiply(TelaW4A8 p) {
                     auto src = p.weights + size_t(c) * (p.k / 2) + j / 2 + t * 2;
                     lo = unpack(src); hi = unpack(src + 8);
                 }
-                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                    : "+r"(acc[b][0]), "+r"(acc[b][1]), "+r"(acc[b][2]), "+r"(acc[b][3])
-                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(lo), "r"(hi));
+                dot32(acc[b], a, lo, hi);
             }
         }
         #pragma unroll
@@ -103,13 +118,19 @@ __global__ void multiply(TelaW4A8 p) {
             for (int i = 0; i < 4; ++i) {
                 int r = arow + (i / 2) * 8, c = col + b * 8 + t * 2 + i % 2;
                 if (r >= p.m || c >= p.n) continue;
-                // Keep the integer dot in half range. Tela restores the remaining
-                // factor of 64 after accumulating all groups in FP16.
-                half dot = __float2half_rn(float(acc[b][i]) / 1024.f);
-                sum[b][i] = __hfma(__hmul(dot, p.scales[c * groups + g]), p.act_scales[r * groups + g], sum[b][i]);
+                sum[b][i] = add_group(acc[b][i], p.scales[c * groups + g],
+                                      p.act_scales[r * groups + g], sum[b][i]);
             }
         }
     }
+    finish(p, row, col, sum);
+#endif
+}
+
+__device__ __forceinline__ void finish(TelaW4A8 p, int row, int col, half sum[4][4]) {
+#if __CUDA_ARCH__ >= 800
+    int lane = threadIdx.x % 32, t = lane % 4;
+    int arow = row + lane / 4, bcol = col + lane / 4;
     // Accumulate the BF16 correction into the same FP32 registers before rounding.
     float result[4][4];
     #pragma unroll
@@ -155,6 +176,96 @@ __global__ void multiply(TelaW4A8 p) {
     }
 #endif
 }
+
+// Each warp owns 32x32 outputs. Wider blocks reuse the same 64 rows of
+// activation codes across four warps without increasing per-thread work.
+template<int N>
+__global__ void multiply_tiled(TelaW4A8 p) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int warps_per_row = N / 32;
+    __shared__ __align__(16) uint8_t tile[4][64 * 64 + N * 32];
+    int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    // Adjacent blocks reuse the same columns of the packed matrix in L2.
+    int row = blockIdx.x * 64, col = blockIdx.y * N;
+    int wr = warp / warps_per_row * 32, wc = warp % warps_per_row * 32;
+    // Swizzle 16-byte chunks so the eight rows of a fragment use different banks.
+    auto codes = [&](int slot, int r, int part) {
+        return tile[slot] + r * 64 + (part ^ (r / 2 % 4)) * 16;
+    };
+    auto weights = [&](int slot, int c, int part) {
+        return tile[slot] + 64 * 64 + c * 32 + (part ^ (c / 4 % 2)) * 16;
+    };
+    auto stage = [&](int j, int slot) {
+        #pragma unroll
+        for (int i = 0; i < 128 / N; ++i) {
+            int r = tid / 4 + i * (N / 2), part = tid % 4;
+            auto dst = __cvta_generic_to_shared(codes(slot, r, part));
+            auto src = p.codes + size_t(min(row + r, p.m - 1)) * p.k + j + part * 16;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(unsigned(dst)), "l"(src) : "memory");
+        }
+        int c = tid / 2, part = tid % 2;
+        auto dst = __cvta_generic_to_shared(weights(slot, c, part));
+        auto src = p.weights + size_t(col + c) * (p.k / 2) + j / 2 + part * 16;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(unsigned(dst)), "l"(src) : "memory");
+    };
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        stage(i * 64, i);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    }
+    half sum[2][4][4] = {};
+    int groups = p.k / 256;
+    for (int g = 0; g < groups; ++g) {
+        int acc[2][4][4] = {};
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            // Wait for this stage and all readers of the slot about to be reused.
+            // Empty commits at the end keep the wait distance constant.
+            asm volatile("cp.async.wait_group 2;" ::: "memory");
+            __syncthreads();
+            int next = g * 256 + (s + 3) * 64;
+            if (next < p.k) stage(next, (s + 3) % 4);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int a[2][4];
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    int r = wr + h * 16 + lane % 16;
+                    int part = j * 2 + lane / 16;
+                    auto ptr = codes(s, r, part);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(a[h][0]), "=r"(a[h][1]), "=r"(a[h][2]), "=r"(a[h][3])
+                        : "r"(unsigned(__cvta_generic_to_shared(ptr))));
+                }
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    int c = wc + b * 8 + lane / 4;
+                    auto src = weights(s, c, j) + lane % 4 * 2;
+                    unsigned lo = unpack(src), hi = unpack(src + 8);
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) dot32(acc[h][b], a[h], lo, hi);
+                }
+            }
+        }
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    int r = min(row + wr + h * 16 + lane / 4 + (i / 2) * 8, p.m - 1);
+                    int c = col + wc + b * 8 + lane % 4 * 2 + i % 2;
+                    sum[h][b][i] = add_group(acc[h][b][i], p.scales[c * groups + g],
+                                             p.act_scales[r * groups + g], sum[h][b][i]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) finish(p, row + wr + h * 16, col + wc, sum[h]);
+#endif
+}
 }
 
 extern "C" int dk_tela_w4a8(const TelaW4A8 *p, cudaStream_t stream) {
@@ -169,6 +280,14 @@ extern "C" int dk_tela_w4a8(const TelaW4A8 *p, cudaStream_t stream) {
         case 256: quantize<256><<<blocks, 128, 0, stream>>>(*p); break;
         default: return cudaErrorInvalidValue;
     }
-    multiply<<<dim3((p->n + 127) / 128, (p->m + 15) / 16), 128, 0, stream>>>(*p);
+    if (p->group == 256 && p->n % 64 == 0 && p->n / 64 <= 65535 && p->m >= 32 &&
+        (uintptr_t(p->weights) | uintptr_t(p->codes)) % 16 == 0) {
+        int rows = (p->m + 63) / 64;
+        if (p->n % 128 == 0)
+            multiply_tiled<128><<<dim3(rows, p->n / 128), 256, 0, stream>>>(*p);
+        else
+            multiply_tiled<64><<<dim3(rows, p->n / 64), 128, 0, stream>>>(*p);
+    } else
+        multiply<<<dim3((p->n + 127) / 128, (p->m + 15) / 16), 128, 0, stream>>>(*p);
     return cudaGetLastError();
 }

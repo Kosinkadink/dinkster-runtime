@@ -8,14 +8,15 @@ use dinkster_models::flux::FluxEngine;
 use dinkster_models::host_demand::WeightSpec;
 use dinkster_models::qwen_image::QwenImageEngine;
 use dinkster_models::unified::{
-    select_ranks, sequence_config, DiffusionModel, RankRequest, SamplingStrategy, UnifiedFluxModel,
-    UnifiedQwenImageModel, UnifiedWanModel,
+    select_ranks, sequence_config, DiffusionModel, RankRequest, SamplingStrategy, ShareRounding,
+    UnifiedFluxModel, UnifiedQwenImageModel, UnifiedWanModel,
 };
 use dinkster_models::wan::WanEngine;
 use std::path::Path;
 use support::{
-    write_fp8_wan_header, write_tiny_flux, write_tiny_qwen_image, write_tiny_wan, write_wan_header,
-    HEADS,
+    write_fp8_flux_header, write_fp8_qwen_image_header, write_fp8_wan_header, write_tiny_flux,
+    write_tiny_qwen_image, write_tiny_wan, write_wan_header, DIM, HEADS, IMAGE_CHANNELS,
+    LATENT_CHANNELS,
 };
 
 /// The heads `weights` state for their sequence split, read with their host layout from
@@ -61,24 +62,44 @@ fn a_checkpoint_states_the_heads_its_sequence_split_divides() -> Result<()> {
     Ok(())
 }
 
-/// The planner reads, before anything is loaded, whether the ranks of a sequence split
-/// would each round activations on a scale of their own: a checkpoint of FP8 matrices
-/// that stores no activation scale says so, and one that stores them, or stores full
-/// precision, does not.
+/// The planner reads, before anything is loaded, what a sequence split of the checkpoint
+/// does when its ranks would each round activations on a scale of their own. A checkpoint
+/// of FP8 matrices that stores no activation scale is such a one; one that stores them,
+/// or stores full precision, is not. Qwen-Image and the 14B text-to-video Wan get a head
+/// split that says so; every other model gets no sequence split.
 #[test]
-fn a_checkpoint_states_whether_its_split_ranks_round_by_the_rows_they_hold() -> Result<()> {
-    let rounds = |path: &Path| -> Result<bool> {
-        let weights = WeightSpec::WanDiffusion { path: path.to_path_buf() };
-        Ok(weights.planned(None)?.1.expect("the weights sample").rounds_by_share)
+fn a_checkpoint_states_what_its_split_does_when_ranks_round_by_the_rows_they_hold() -> Result<()> {
+    use ShareRounding::{HeadSplitReported, Refused};
+    let rounding = |weights: WeightSpec| -> Result<Option<ShareRounding>> {
+        Ok(weights.planned(None)?.1.expect("the weights sample").share_rounding)
     };
-    let by_call = write_fp8_wan_header("fp8-by-call", false);
-    let stored = write_fp8_wan_header("fp8-stored", true);
-    let full = write_wan_header("full-precision", support::DIM);
-    assert!(rounds(&by_call)?);
-    assert!(!rounds(&stored)?);
-    assert!(!rounds(&full)?);
-    assert_eq!(stated(&by_call)?, Some(HEADS));
-    for path in [by_call, stored, full] {
+    let wan = |path: &Path| rounding(WeightSpec::WanDiffusion { path: path.to_path_buf() });
+    let fp8 = |name: &str, width, reads, scales| write_fp8_wan_header(name, width, reads, scales);
+
+    let tiny = fp8("fp8-tiny", DIM, LATENT_CHANNELS, false);
+    let stored = fp8("fp8-stored", DIM, LATENT_CHANNELS, true);
+    let full = write_wan_header("full-precision", DIM);
+    assert_eq!(wan(&tiny)?, Some(Refused));
+    assert_eq!(wan(&stored)?, None);
+    assert_eq!(wan(&full)?, None);
+    assert_eq!(stated(&tiny)?, Some(HEADS));
+
+    // The 14B text-to-video Wan is 5120 wide and reads the 16 channels it predicts. One
+    // that reads an image beside them, or is another width, is another model.
+    let shown = fp8("fp8-14b", 5120, LATENT_CHANNELS, false);
+    let image = fp8("fp8-14b-image", 5120, LATENT_CHANNELS + IMAGE_CHANNELS, false);
+    let small = fp8("fp8-5b", 3072, LATENT_CHANNELS, false);
+    assert_eq!(wan(&shown)?, Some(HeadSplitReported));
+    assert_eq!(wan(&image)?, Some(Refused));
+    assert_eq!(wan(&small)?, Some(Refused));
+
+    let qwen_image = write_fp8_qwen_image_header("fp8-qwen-image");
+    let flux = write_fp8_flux_header("fp8-flux");
+    let weights = WeightSpec::QwenImageDiffusion { path: qwen_image.clone() };
+    assert_eq!(rounding(weights)?, Some(HeadSplitReported));
+    assert_eq!(rounding(WeightSpec::Flux1Diffusion { path: flux.clone() })?, Some(Refused));
+
+    for path in [tiny, stored, full, shown, image, small, qwen_image, flux] {
         std::fs::remove_file(path)?;
     }
     Ok(())
@@ -104,7 +125,7 @@ fn the_planner_gives_each_wan_width_the_ranks_its_heads_divide_among() -> Result
             let request = RankRequest {
                 requested: SamplingStrategy::parse(strategy)?,
                 sequence_heads: Some(heads),
-                rounds_by_share: false,
+                share_rounding: None,
                 steps: 20,
                 cfg: 1.0,
                 has_negative: false,

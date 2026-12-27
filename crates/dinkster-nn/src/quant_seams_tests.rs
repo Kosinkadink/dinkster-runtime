@@ -236,6 +236,41 @@ fn tela_signed_groups_and_checkpoint_correction_survive_an_adapter() {
 }
 
 #[test]
+fn tela_batched_projection_matches_short_batches_across_partial_rows() {
+    let _device = dinkster_hal::device_test_guard();
+    if CudaBackend::device_count() == 0 {
+        return;
+    }
+    let be = CudaBackend::new(2 << 30).unwrap();
+    let path = std::env::temp_dir().join(format!("dk_tela_batch_{}.safetensors", std::process::id()));
+    let (m, n, k) = (67, 128, 512);
+    let codes: Vec<_> = (0..n * k / 2).map(|i| (i * 37 + i / 97) as u8).collect();
+    let scales: Vec<_> = (0..n * 2).map(|i| half::f16::from_f32((i % 7 + 1) as f32 / 32.)).collect();
+    let mut down = vec![bf16::ZERO; 16 * k];
+    down[k - 1] = bf16::ONE;
+    write_safetensors(&path, &[
+        ("p.q_weight", "U8", &[n, k / 2], &codes),
+        ("p.w_scale", "F16", &[n, 2], bytemuck::cast_slice(&scales)),
+        ("p.smooth_scale", "BF16", &[k], bytemuck::cast_slice(&vec![bf16::ONE; k])),
+        ("p.lora_down", "BF16", &[16, k], bytemuck::cast_slice(&down)),
+        ("p.lora_up", "BF16", &[n, 16], bytemuck::cast_slice(&vec![bf16::ONE; n * 16])),
+    ]);
+    let st = SafetensorsFile::open(&path).unwrap();
+    let mut builder = BlobBuilder::with_capacity(0);
+    let spec = pack_linear(&st, "p", DType::BF16, None, &mut builder).unwrap();
+    let blob = builder.finish_vec();
+    let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
+    weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
+    let x: Vec<_> = (0..m * k).map(|i| bf16::from_f32((i * 13 % 101) as f32 - 50.)).collect();
+    let expected: Vec<_> = x.chunks(17 * k)
+        .flat_map(|rows| run_spec_m(&be, &spec, &weights, rows, rows.len() / k, k))
+        .collect();
+    assert_eq!(run_spec_m(&be, &spec, &weights, &x, m, k), expected);
+    drop(st);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn tela_fused_shards_take_their_own_queries_keys_and_values() {
     let _device = dinkster_hal::device_test_guard();
     if CudaBackend::device_count() == 0 {
