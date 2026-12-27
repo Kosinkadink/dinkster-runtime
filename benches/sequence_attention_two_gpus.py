@@ -288,31 +288,36 @@ def main() -> None:
                     "devices": [backend.device_ordinal for backend in assigned],
                     "limit_gib": round(limit / GIB, 2),
                 }
-                with runtime.managed_grant(
-                    weights, models=loaded, factors=loaded, ranks=len(assigned),
-                    schedule=schedule, conditioning=conditioning, latent=latent,
-                ) as grant:
-                    for backend in assigned:
-                        grant.assign(backend, limit)
-                    if engine is None:
-                        engine = sampler(path, backends=assigned[:1], grant=grant)
-                    engine.ensure_backends(assigned, grant)
-                    grant.loaded(engine)
-                    timed = Timed()
-                    attention = dict(asked)
-                    if "attention_schedule" in asked:
-                        attention["attention_report"] = timed.attention
-                    try:
-                        out = np.asarray(
-                            sample(engine, assigned, timed, grant, strategy, **attention)
-                        ).ravel().copy()
-                    except Exception as error:  # noqa: BLE001 - a refused call is a result
-                        out = None
-                        record["error"] = str(error)
-                    record |= timed.record()
-                    record["mapped_gib_by_rank"] = [
-                        round(b / GIB, 2) for b in engine.mapped_bytes_by_rank()
-                    ]
+                # A grant too small for the call can be refused when it is assigned or when
+                # the devices are prepared, before the sample starts.
+                timed = Timed()
+                out = None
+                try:
+                    with runtime.managed_grant(
+                        weights, models=loaded, factors=loaded, ranks=len(assigned),
+                        schedule=schedule, conditioning=conditioning, latent=latent,
+                    ) as grant:
+                        for backend in assigned:
+                            grant.assign(backend, limit)
+                        if engine is None:
+                            engine = sampler(path, backends=assigned[:1], grant=grant)
+                        engine.ensure_backends(assigned, grant)
+                        grant.loaded(engine)
+                        attention = dict(asked)
+                        if "attention_schedule" in asked:
+                            attention["attention_report"] = timed.attention
+                        try:
+                            out = np.asarray(
+                                sample(engine, assigned, timed, grant, strategy, **attention)
+                            ).ravel().copy()
+                        finally:
+                            record["mapped_gib_by_rank"] = [
+                                round(b / GIB, 2) for b in engine.mapped_bytes_by_rank()
+                            ]
+                except Exception as error:  # noqa: BLE001 - a refused call is a result
+                    out = None
+                    record["error"] = str(error)
+                record |= timed.record()
                 ran = record["ran"][-1]["split"] if record["ran"] else None
                 said = [record.get("error", "")] + [p["reason"] for p in record["ran"]]
                 # A required Ring names the missing link too, and runs through host memory.
