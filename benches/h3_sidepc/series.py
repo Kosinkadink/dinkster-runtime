@@ -21,6 +21,7 @@ assert not any(
         "SM86_TRACE",
         "H3_CAPTURE",
         "DK_LOAD_TRACE",
+        "DK_H3_SPANS",
     )
 )
 if "-capture-" in tag:
@@ -38,7 +39,8 @@ if "-first-trace-" in tag:
         Path("profile74.dll").resolve(strict=True)
     )
     os.environ["SM86_TRACE"] = str(Path(tag).resolve())
-    os.environ["DK_LOAD_TRACE"] = "1"
+    if tag.startswith("managed-"):
+        os.environ["DK_H3_SPANS"] = str(Path(tag + "-spans").resolve())
 os.environ.update(
     PYTHONPATH=str(Path("comfy").resolve()),
     HF_HUB_OFFLINE="1",

@@ -1,0 +1,115 @@
+diff --git a/crates/dinkster-ffi/src/lib.rs b/crates/dinkster-ffi/src/lib.rs
+index 008ebf0..039b9df 100644
+--- a/crates/dinkster-ffi/src/lib.rs
++++ b/crates/dinkster-ffi/src/lib.rs
+@@ -3920,6 +3920,7 @@ fn load_qwen3vl(
+     ckpt: &str,
+     keep: Keep,
+ ) -> Result<DkQwen3VlEncoderHandle> {
++    let _span = dinkster_hal::H3Span::start("construct_qwen", 0);
+     let backend = backends.first().context("Expected at least one backend")?;
+     let engine = QwenEncoderGroup::load(backends, method, ckpt.as_ref(), false)?;
+     Ok(DkQwen3VlEncoderHandle {
+diff --git a/crates/dinkster-ffi/src/sampling.rs b/crates/dinkster-ffi/src/sampling.rs
+index 52abd7f..856375a 100644
+--- a/crates/dinkster-ffi/src/sampling.rs
++++ b/crates/dinkster-ffi/src/sampling.rs
+@@ -849,12 +849,14 @@ unsafe fn sample_conditioned_av(
+             None
+         };
+         let _negative = neg.as_ref().and_then(|neg| conditioning_copied(running, neg));
++        let noise_span = dinkster_hal::H3Span::start("noise", 0);
+         let mut noise = prepare_multistream_seed_noise_f32(
+             &[&video_shape, &audio_shape],
+             seed,
+             guider.seed_mode,
+             None,
+         )?;
++        drop(noise_span);
+         if let Some((length, overlap)) = freenoise {
+             for (stream, count, stride) in [(0, frames, height * width), (1, audio_frames, 1)] {
+                 apply_freenoise(&mut noise[stream], count, stride, frames, length, overlap, seed)?;
+diff --git a/crates/dinkster-hal/src/lib.rs b/crates/dinkster-hal/src/lib.rs
+index 106ee39..ec04c3e 100644
+--- a/crates/dinkster-hal/src/lib.rs
++++ b/crates/dinkster-hal/src/lib.rs
+@@ -99,6 +99,33 @@ pub enum BackendKind {
+ pub mod traits;
+ pub use traits::*;
+
++pub struct H3Span(&'static str, usize, std::time::SystemTime);
++
++impl H3Span {
++    pub fn start(label: &'static str, size: usize) -> Self {
++        Self(label, size, std::time::SystemTime::now())
++    }
++}
++
++impl Drop for H3Span {
++    fn drop(&mut self) {
++        use std::io::Write;
++        use std::sync::OnceLock;
++        let end = std::time::SystemTime::now();
++        static FILE: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
++        let Some(file) = FILE.get_or_init(|| {
++            let path = std::env::var("DK_H3_SPANS").ok()?;
++            let dest = format!("{path}-{}.csv", std::process::id());
++            std::fs::File::create_new(dest).ok().map(Mutex::new)
++        }) else { return };
++        let ns = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
++        let line = format!("{},{},{},{},{:?}\n", ns(self.2), ns(end), self.0, self.1, std::thread::current().id());
++        if let Ok(mut f) = file.lock() {
++            let _ = f.write_all(line.as_bytes());
++        }
++    }
++}
++
+ pub mod pool;
+ pub use pool::{
+     DeviceMemoryRefused, PhysicalVmmPool, PoolStats, PoolUse, StreamingPassGuard, POOL_PAGE_BYTES,
+diff --git a/crates/dinkster-nn/src/shared_host.rs b/crates/dinkster-nn/src/shared_host.rs
+index 1c884ba..bdb1171 100644
+--- a/crates/dinkster-nn/src/shared_host.rs
++++ b/crates/dinkster-nn/src/shared_host.rs
+@@ -271,6 +271,7 @@ impl StagedSource {
+         resident: bool,
+         sw: &mut SliceBlobWriter<'_>,
+     ) -> Result<()> {
++        let _span = dinkster_hal::H3Span::start("repack", i);
+         let read_again = self.file.as_ref().is_some_and(is_read_again);
+         sw.reads_from(self.mapped(), read_again);
+         sw.stays_in_file(resident && read_again && file_keeps_blocks());
+diff --git a/crates/dinkster-nn/src/streamer.rs b/crates/dinkster-nn/src/streamer.rs
+index a9df293..f02d6df 100644
+--- a/crates/dinkster-nn/src/streamer.rs
++++ b/crates/dinkster-nn/src/streamer.rs
+@@ -1526,6 +1526,11 @@ impl BlockStreamer {
+         let mut arena = WeightArena::reserve(backend, aligned_caps, block_caps_bytes)
+             .context("reserving the weight arena's address range")?;
+         let num_blocks = block_caps_bytes.len();
++        let pack_timed = |i: usize, sw: &mut SliceBlobWriter<'_>| {
++            let _span = dinkster_hal::H3Span::start("pack", i);
++            pack_into_pinned(i, sw)
++        };
++        let pack_into_pinned = &pack_timed;
+         // Managed loads already reserve their staging space. Clear any load announcement
+         // without asking idle models to make room for optional checkpoint copies.
+         let pool = dinkster_hal::HostRamPool::global();
+diff --git a/crates/dinkster-safetensors/src/lib.rs b/crates/dinkster-safetensors/src/lib.rs
+index 305bd42..6d4355a 100644
+--- a/crates/dinkster-safetensors/src/lib.rs
++++ b/crates/dinkster-safetensors/src/lib.rs
+@@ -3705,10 +3705,13 @@ pub fn read_mapped_bytes_direct(dst: &mut [u8], src: &[u8]) -> bool {
+                 .then(|| (m.file.clone(), offset, m.used.clone()))
+         });
+         range.is_some_and(|(file, offset, used)| {
++            let _span = dinkster_hal::H3Span::start("buffered_read", src.len());
+             let read = file.read(dst, offset);
+             if read {
+                 used.reader_copied_bytes
+                     .fetch_add(src.len() as u64, std::sync::atomic::Ordering::Relaxed);
++            } else {
++                let _miss = dinkster_hal::H3Span::start("read_fallback", src.len());
+             }
+             read
+         })

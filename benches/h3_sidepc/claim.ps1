@@ -11,6 +11,7 @@ $policy=if($managed){'comfy_kitchen_int8'}else{'ck'}
 $env:DINKSTER_FFI_LIB=$null
 if($managed){
     $arm=if($Tag.StartsWith('managed-h3ck2-')){'ck2'}else{'clean'}
+    if ($Tag.StartsWith('managed-h3clean-first-trace-')) {$arm='spans'}
     $env:DINKSTER_FFI_LIB="$pwd\h3full\$arm-target\release\dinkster_ffi.dll"
     if ((Get-FileHash $env:DINKSTER_FFI_LIB).Hash -ne $env:SM86_EXPECTED_SHA) {throw 'Wrong build'}
     if (Get-NetTCPConnection -LocalPort 24786 -State Listen -ErrorAction SilentlyContinue) {throw 'Busy port'}
