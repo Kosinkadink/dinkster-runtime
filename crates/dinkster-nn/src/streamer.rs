@@ -4524,9 +4524,8 @@ impl BlockStreamer {
                         run_res?;
                         match cap_res {
                             Ok(g) => {
+                                be.launch_new_block_graph(&g)?;
                                 captured_chunks.push(g);
-                                let g_ref = captured_chunks.last().unwrap();
-                                be.launch_graph(g_ref)?;
                             }
                             Err(_) => {
                                 chunk_failed_at = Some(c0);
@@ -4639,9 +4638,8 @@ impl BlockStreamer {
                 run_res?;
                 match cap_res {
                     Ok(g) => {
+                        backend.launch_new_block_graph(&g)?;
                         graph_buckets[b_idx].graphs[block_idx] = Some(g);
-                        let g_ref = graph_buckets[b_idx].graphs[block_idx].as_ref().unwrap();
-                        backend.launch_graph(g_ref)?;
                     }
                     Err(_) => {
                         backend.check_cancelled()?;
@@ -4817,9 +4815,8 @@ impl BlockStreamer {
                         run_res?;
                         match cap_res {
                             Ok(g) => {
+                                self.backend.launch_new_block_graph(&g)?;
                                 captured_chunks.push(g);
-                                let g_ref = captured_chunks.last().unwrap();
-                                self.backend.launch_graph(g_ref)?;
                             }
                             Err(_) => {
                                 chunk_failed_at = Some(c0);

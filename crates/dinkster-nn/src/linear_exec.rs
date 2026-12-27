@@ -286,6 +286,15 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
         Ok(())
     };
     match &spec.encoding {
+        LinearEncoding::TelaW4A8 { group_size, svd, .. } => {
+            let tile = tela::tile_rows(spec.in_features, *group_size, svd.rank)?;
+            for rows in [m.min(tile), m % tile] {
+                if rows != 0 {
+                    backend.prewarm_gemm(rows, svd.rank, spec.in_features, DType::BF16.gemm_code(), false)?;
+                }
+            }
+            Ok(())
+        }
         LinearEncoding::Int8ConvRot { .. } | LinearEncoding::W4A8ConvRot { .. } => {
             backend.prewarm_gemm(m, spec.out_features, spec.in_features, 3, false)
         }
@@ -870,6 +879,7 @@ pub fn reserve_linear_kernel_scratch_for_epilogue(
     let needs_f32_beta = epilogue == EpilogueMode::AddBeforeRound;
     let (n, k) = (spec.out_features, spec.in_features);
     match &spec.encoding {
+        LinearEncoding::TelaW4A8 { .. } => {}
         LinearEncoding::Int8ConvRot { .. } => {
             let out_code = act_dtype.gemm_code();
             // Never read: a probed launch returns before it touches its arguments.
@@ -3861,6 +3871,44 @@ pub unsafe fn exec_linear_with_workspace(
                 stream,
             )
         }
+        LinearEncoding::TelaW4A8 { group_size, w_q4_off, scales_off, bias_off, svd } => {
+            if act_dtype != DType::BF16 || scratch.c_i32.is_null() {
+                bail!("Tela W4A8 requires BF16 input and dequantization scratch");
+            }
+            let (xa, _) = eval_dense_input_act_into(
+                x, m, k, act_dtype, input_act, rms_w_ptr, rms_eps, scratch.act_buf, stream,
+            )?;
+            let tile = tela::tile_rows(k, *group_size, svd.rank)?;
+            for start in (0..m).step_by(tile) {
+                let rows = tile.min(m - start);
+                let input = xa.byte_add(start * k * 2);
+                let codes = scratch.c_i32.cast::<i8>();
+                let mid = codes.add(rows * k).cast::<c_void>();
+                backend.gemm_float_raw(
+                    input, base_u8.add(svd.down_bf16_off).cast(), std::ptr::null(), mid,
+                    rows, svd.rank, k, DType::BF16, 1.0, 0.0,
+                )?;
+                let args = dinkster_kernels::vtable::TelaW4A8 {
+                    x: input,
+                    smooth: base_u8.add(svd.smooth_off.unwrap()).cast(),
+                    weights: base_u8.add(*w_q4_off),
+                    scales: base_u8.add(*scales_off).cast(),
+                    mid,
+                    up: base_u8.add(svd.up_bf16_off).cast(),
+                    bias: bias_off.map_or(std::ptr::null(), |off| base_u8.add(off).cast()),
+                    residual: residual_in_out.wrapping_byte_add(start * n * 2),
+                    gate: gate_or_scale,
+                    segments: if seg_ids.is_null() { seg_ids } else { seg_ids.add(start) },
+                    out: out.byte_add(start * n * 2),
+                    codes,
+                    act_scales: mid.byte_add(rows * svd.rank * 2),
+                    m: rows.try_into()?, n: n.try_into()?, k: k.try_into()?,
+                    rank: svd.rank.try_into()?, group: *group_size as i32, epilogue: epilogue as i32,
+                };
+                dinkster_kernels::dk_tela_w4a8(&args, stream)?;
+            }
+            Ok(())
+        }
         LinearEncoding::W4A8ConvRot {
             bits,
             group_size,
@@ -4695,15 +4743,19 @@ mod tests {
         if be.kind() != dinkster_hal::BackendKind::Cuda {
             return Ok(());
         }
-        let (m, n, k) = (512, 512, 256);
+        // One full 4608-column tile and a 128-column tail with the original row stride.
+        let (m, n, k) = (516, 4736, 5376);
         let rows = m * k;
         let weight = rows + m * 4;
         let scales = weight + n * k * 6 / 8;
         let channels = scales + n * k / 32;
         let bias = channels + n * 4;
         let out = bias + n * 4;
-        let tile = out + m * n * 2;
-        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, tile + n * k + 256)?;
+        let gate = out + m * n * 2;
+        let segments = gate + 2 * n * 4;
+        let tile = segments + m * 4;
+        let capacity = 4608 * k;
+        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, tile + capacity + 256)?;
         let stream = be.compute_stream();
         // Every W6 code is 33 (+1). The product is -1, so rounding the bias to BF16 loses the result.
         let mut packed = vec![0x11u8; n * k * 6 / 8];
@@ -4716,20 +4768,44 @@ mod tests {
         ws.upload_slice(scales, &vec![0x38u8; n * k / 32], stream)?;
         ws.upload_slice(channels, &vec![1.0f32; n], stream)?;
         ws.upload_slice(bias, &vec![0.999f32; n], stream)?;
-        for (start, bytes) in [(tile, n * k - 1), (0, n * k), (tile, n * k)] {
+        ws.upload_slice(gate, &vec![1.001f32; n], stream)?;
+        ws.upload_slice(gate + n * 4, &vec![-1.0f32; n], stream)?;
+        ws.upload_slice(segments, &(0..m as i32).map(|i| i % 2).collect::<Vec<_>>(), stream)?;
+        // The residual cancels the rounded product, but not the FP32 sum.
+        let adapter = bf16::from_f32(0.001);
+        for (start, bytes, mode) in [
+            (tile, capacity, EpilogueMode::None),
+            (tile, capacity - 1, EpilogueMode::AddBeforeRound),
+            (0, capacity, EpilogueMode::AddBeforeRound),
+            (tile, capacity, EpilogueMode::AddBeforeRound),
+            (tile, capacity, EpilogueMode::SegmentedGate),
+        ] {
+            let gated = mode == EpilogueMode::SegmentedGate;
+            ws.upload_slice(out, &vec![adapter; m * n], stream)?;
             ws.upload_slice(tile + bytes, &[0x5au8; 16], stream)?;
             unsafe {
                 dinkster_kernels::dk_grouped_int8_mma(
                     ws.ptr_offset(0).cast(), ws.ptr_offset(rows).cast(), ws.ptr_offset(weight).cast(),
                     ws.ptr_offset(scales).cast(), ws.ptr_offset(channels).cast(), std::ptr::null(),
-                    ws.ptr_offset(bias).cast(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                    ws.ptr_offset(bias).cast(), ws.ptr_offset(out),
+                    if gated { ws.ptr_offset(gate).cast() } else { std::ptr::null() },
+                    if gated { ws.ptr_offset(segments).cast() } else { std::ptr::null() },
                     ws.ptr_offset(out), DType::BF16.gemm_code(), m as i64, n as i64, k as i64,
-                    32, 6, 0, ws.ptr_offset(start).cast(), bytes, stream,
+                    32, 6, mode as i32, ws.ptr_offset(start).cast(), bytes, stream,
                 )?;
             }
             be.sync_compute()?;
             assert_eq!(ws.download_vec::<u8>(tile + bytes, 16)?, [0x5a; 16]);
-            assert!(ws.download_vec::<bf16>(out, m * n)?.iter().all(|&v| v == bf16::from_f32(0.999 - 1.0)));
+            for (i, row) in ws.download_vec::<bf16>(out, m * n)?.chunks_exact(n).enumerate() {
+                let expected = match mode {
+                    EpilogueMode::None => bf16::from_f32(0.999 - 1.0),
+                    EpilogueMode::AddBeforeRound => bf16::from_f32((0.999 - 1.0) + adapter.to_f32()),
+                    EpilogueMode::SegmentedGate if i % 2 == 0 => bf16::ZERO,
+                    EpilogueMode::SegmentedGate => bf16::from_f32(2.0 * adapter.to_f32()),
+                    _ => unreachable!(),
+                };
+                assert!(row.iter().all(|&v| v == expected));
+            }
         }
         Ok(())
     }

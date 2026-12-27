@@ -124,6 +124,183 @@ fn run_spec_m(
 }
 
 #[test]
+fn int8_adapter_scales_match_when_packed_separately() {
+    let _device = dinkster_hal::device_test_guard();
+    if CudaBackend::device_count() == 0 {
+        return;
+    }
+    let be = CudaBackend::new(2 << 30).unwrap();
+    let path = std::env::temp_dir().join(format!("dk_i8_adapter_{}.safetensors", std::process::id()));
+    let cfg = br#"{"format":"int8_tensorwise","convrot":true}"#;
+    write_safetensors(&path, &[
+        ("p.weight", "I8", &[64, 256], &[0; 64 * 256]),
+        ("p.weight_scale", "F32", &[1], &1f32.to_le_bytes()),
+        ("p.comfy_quant", "U8", &[cfg.len()], cfg),
+        ("p.lora_A.weight", "BF16", &[8, 256], bytemuck::cast_slice(&[bf16::ONE; 8 * 256])),
+        ("p.lora_B.weight", "BF16", &[64, 8], bytemuck::cast_slice(&[bf16::ONE; 64 * 8])),
+    ]);
+    let st = SafetensorsFile::open(&path).unwrap();
+    let adapter = LoraArchive::open(&path, 0.25).unwrap();
+    let merger = GpuLoraMerger::new(&be, 1 << 20).unwrap();
+    let lora = Some((&adapter, &merger));
+    let mut measure = WindowBlobSink::measure();
+    pack_linear(&st, "p", DType::BF16, lora, &mut measure).unwrap();
+    let mut builder = BlobBuilder::with_capacity(measure.next_offset());
+    pack_linear(&st, "p", DType::BF16, lora, &mut builder).unwrap();
+    let blob = builder.finish_vec();
+    assert_eq!(measure.next_offset(), blob.len());
+    let mut scales = [0; 64 * 4];
+    let mut window = WindowBlobSink::new(&mut scales, 64 * 256);
+    pack_linear(&st, "p", DType::BF16, lora, &mut window).unwrap();
+    assert_eq!(scales, blob[64 * 256..]);
+    assert!(scales.chunks_exact(4).all(|s| f32::from_le_bytes(s.try_into().unwrap()) > 0.));
+    drop((st, adapter));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn tela_signed_groups_and_checkpoint_correction_survive_an_adapter() {
+    let _device = dinkster_hal::device_test_guard();
+    if CudaBackend::device_count() == 0 {
+        return;
+    }
+    let be = CudaBackend::new(2 << 30).unwrap();
+    let path = std::env::temp_dir().join(format!("dk_tela_{}.safetensors", std::process::id()));
+    let mut codes = [0u8; 128];
+    codes[0] = 0x87;
+    codes[32] = 0xe3;
+    let scales = [0.5, 2., 1., 1.].map(half::f16::from_f32);
+    let mut smooth = [bf16::ONE; 128];
+    smooth[0] = bf16::from_f32(2.);
+    smooth[65] = bf16::from_f32(4.);
+    let mut down = [bf16::ZERO; 8 * 128];
+    down[0] = bf16::from_f32(0.5);
+    let mut up = [bf16::ZERO; 16];
+    up[0] = bf16::from_f32(2.);
+    up[8] = bf16::from_f32(-1.);
+    let mut a = [bf16::ZERO; 128];
+    a[65] = bf16::ONE;
+    write_safetensors(&path, &[
+        ("p.q_weight", "U8", &[2, 64], &codes),
+        ("p.w_scale", "F16", &[2, 2], bytemuck::cast_slice(&scales)),
+        ("p.smooth_scale", "BF16", &[128], bytemuck::cast_slice(&smooth)),
+        ("p.lora_down", "BF16", &[8, 128], bytemuck::cast_slice(&down)),
+        ("p.lora_up", "BF16", &[2, 8], bytemuck::cast_slice(&up)),
+        ("p.bias", "F32", &[2], bytemuck::cast_slice(&[1f32, 2.])),
+        ("p.lora_A.weight", "BF16", &[1, 128], bytemuck::cast_slice(&a)),
+        ("p.lora_B.weight", "F32", &[2, 1], bytemuck::cast_slice(&[1f32, -2.])),
+    ]);
+    let st = SafetensorsFile::open(&path).unwrap();
+    let adapter = LoraArchive::open(&path, 0.25).unwrap();
+    let merger = GpuLoraMerger::new(&be, 1 << 20).unwrap();
+    let mut x = [bf16::ZERO; 128];
+    x[0] = bf16::from_f32(16.);
+    x[65] = bf16::from_f32(32.);
+    // The two Walsh impulses give (7 - 8) / 2 + (3 + 2) * 2. The correction
+    // adds [8, -4] before bias. The adapter uses the unsmoothed second impulse.
+    for (lora, expected) in [(None, [18.5, -2.]), (Some((&adapter, &merger)), [26.5, -18.])] {
+        let mut builder = BlobBuilder::with_capacity(0);
+        let spec = pack_linear(&st, "p", DType::BF16, lora, &mut builder).unwrap();
+        let blob = builder.finish_vec();
+        let mut measure = WindowBlobSink::measure();
+        pack_linear(&st, "p", DType::BF16, lora, &mut measure).unwrap();
+        assert_eq!(measure.next_offset(), blob.len());
+        let mut exact = vec![0; measure.next_offset()];
+        let mut writer = SliceBlobWriter::new(&mut exact);
+        pack_linear(&st, "p", DType::BF16, lora, &mut writer).unwrap();
+        drop(writer);
+        assert_eq!(exact, blob);
+        let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
+        weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
+        assert_eq!(run_spec_m(&be, &spec, &weights, &x, 1, 128), expected);
+    }
+    for rank in 0..2 {
+        let mut builder = BlobBuilder::with_capacity(0);
+        let spec = pack_linear_row_sharded(&st, "p", rank, 2, DType::BF16, &mut builder).unwrap();
+        let blob = builder.finish_vec();
+        let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
+        weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
+        let input = &x[rank * 64..(rank + 1) * 64];
+        // Only the first shard contributes the bias and the nonzero down column.
+        assert_eq!(run_spec_m(&be, &spec, &weights, input, 1, 64), [[8.5, -2.], [10., 0.]][rank]);
+
+        let mut builder = BlobBuilder::with_capacity(0);
+        let spec = pack_combined_linears_col_sharded(&st, &["p"], rank, 2, DType::BF16, &mut builder).unwrap();
+        let blob = builder.finish_vec();
+        let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
+        weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
+        assert_eq!(run_spec_m(&be, &spec, &weights, &x, 1, 128), [[18.5], [-2.]][rank]);
+    }
+    drop((st, adapter));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn tela_fused_shards_take_their_own_queries_keys_and_values() {
+    let _device = dinkster_hal::device_test_guard();
+    if CudaBackend::device_count() == 0 {
+        return;
+    }
+    let be = CudaBackend::new(2 << 30).unwrap();
+    let path = std::env::temp_dir().join(format!("dk_fused_{}.safetensors", std::process::id()));
+    let mut codes = [0u8; 8 * 32];
+    let mut up = [bf16::ZERO; 8 * 8];
+    let mut down = [bf16::ZERO; 8 * 64];
+    down[0] = bf16::ONE;
+    for i in 0..8 {
+        codes[i * 32] = i as u8;
+        up[i * 8] = bf16::from_f32(i as f32);
+    }
+    let scales = [1., 2., 3., 4., 5., 6., 7., 8.].map(half::f16::from_f32);
+    let mut dense = [bf16::ZERO; 8 * 64];
+    for i in 0..8 {
+        dense[i * 64] = bf16::from_f32(i as f32 + 1.);
+    }
+    let mx = br#"{"format":"mxfp8"}"#;
+    write_safetensors(&path, &[
+        ("a.qkv.q_weight", "U8", &[8, 32], &codes),
+        ("a.qkv.w_scale", "F16", &[8, 1], bytemuck::cast_slice(&scales)),
+        ("a.qkv.smooth_scale", "BF16", &[64], bytemuck::cast_slice(&[bf16::ONE; 64])),
+        ("a.qkv.lora_down", "BF16", &[8, 64], bytemuck::cast_slice(&down)),
+        ("a.qkv.lora_up", "BF16", &[8, 8], bytemuck::cast_slice(&up)),
+        ("a.o.weight", "BF16", &[64, 4], &[0; 512]),
+        ("b.qkv.weight", "BF16", &[8, 64], bytemuck::cast_slice(&dense)),
+        ("b.o.weight", "BF16", &[64, 4], &[0; 512]),
+        ("mx.weight", "F8_E4M3", &[128, 64], &[0x38; 128 * 64]),
+        ("mx.weight_scale", "U8", &[128, 4], &[128; 512]),
+        ("mx.comfy_quant", "U8", &[mx.len()], mx),
+    ]);
+    let st = SafetensorsFile::open(&path).unwrap();
+    let group = ProjectionGroup::resolve(&st, "a", "qkv", &["q", "k", "v"], "o", 64).unwrap();
+    let mut x = [bf16::ZERO; 64];
+    x[0] = bf16::from_f32(8.);
+    // Channel i contributes i*(i+1) from the Walsh impulse and 8*i from the correction.
+    for (rank, expected) in [[0., 10., 52., 90.], [22., 36., 70., 112.]].into_iter().enumerate() {
+        let mut builder = BlobBuilder::with_capacity(0);
+        let spec = group.pack(&st, DType::BF16, TpShardConfig::new(rank, 2).unwrap(), &mut builder).unwrap();
+        let blob = builder.finish_vec();
+        assert_eq!(blob.len(), group.estimated_bytes(&st, DType::BF16, 2).unwrap());
+        let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
+        weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
+        assert_eq!(run_spec_m(&be, &spec, &weights, &x, 1, 64), expected);
+    }
+    let dense_group = ProjectionGroup::resolve(&st, "b", "qkv", &["q", "k", "v"], "o", 64).unwrap();
+    let tp = TpShardConfig::new(1, 2).unwrap();
+    let mut b = BlobBuilder::with_capacity(0);
+    let fused = dense_group.pack(&st, DType::BF16, tp, &mut b).unwrap();
+    let mixed = pack_combined_linears_col_sharded(&st, &["a.qkv", "b.qkv"], 1, 2, DType::BF16, &mut b).unwrap();
+    // A dense conversion would turn the MXFP8 weight 1 * 2 into 1.
+    assert!(pack_combined_linears_col_sharded(&st, &["a.qkv", "mx"], 1, 2, DType::BF16, &mut b).is_err());
+    let blob = b.finish_vec();
+    let weights = VmmAllocation::alloc(&be, blob.len()).unwrap();
+    weights.copy_from_host_async(0, &blob, be.compute_stream()).unwrap();
+    assert_eq!(run_spec_m(&be, &fused, &weights, &x, 1, 64), [24., 32., 48., 64.]);
+    assert_eq!(run_spec_m(&be, &mixed, &weights, &x, 1, 64), [52., 70., 90., 112., 40., 48., 56., 64.]);
+    drop(st);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn test_mxfp8_fp8svd_gguf_and_mixed_siblings_gpu_parity() {
     let _device = dinkster_hal::device_test_guard();
     if CudaBackend::device_count() == 0 {

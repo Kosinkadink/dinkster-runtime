@@ -183,7 +183,7 @@ template <typename ElementOutput, int TBM, int TBN, int TBK, int WM, int WN, int
           typename ArchTag = cutlass::arch::Sm80,
           bool ScalarWeightScale = false, int AlignmentAB = 16,
           typename ThreadblockSwizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>,
-          bool Grouped = false>
+          bool Grouped = false, bool AddBeforeRound = false>
 struct FusedInt8Gemm {
     using ElementA = int8_t; using ElementB = int8_t;
     using ElementC = ElementOutput;
@@ -209,10 +209,13 @@ struct FusedInt8Gemm {
     using Mul1 = std::conditional_t<Grouped, cutlass::epilogue::threadblock::VisitorCompute<
         RoundedProduct, ElementCompute, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>, Mul0>;
     using EVT1 = cutlass::epilogue::threadblock::Sm80EVT<Mul1, EVT0, std::conditional_t<Grouped, Accum, WScale>>;
-    using Add2 = cutlass::epilogue::threadblock::VisitorCompute<cutlass::plus, ElementOutput, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>;
+    using Add2 = cutlass::epilogue::threadblock::VisitorCompute<cutlass::plus, std::conditional_t<AddBeforeRound, ElementCompute, ElementOutput>, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>;
     using EVT2 = cutlass::epilogue::threadblock::Sm80EVT<Add2, EVT1, Bias>;
+    using Resid = cutlass::epilogue::threadblock::VisitorAuxLoad<ThreadMap, ElementOutput, cute::Stride<int64_t, _1, int64_t>>;
+    using Add3 = cutlass::epilogue::threadblock::VisitorCompute<cutlass::plus, ElementOutput, ElementCompute, cutlass::FloatRoundStyle::round_to_nearest>;
+    using Sum = cutlass::epilogue::threadblock::Sm80EVT<Add3, EVT2, Resid>;
     using StoreD = cutlass::epilogue::threadblock::VisitorAuxStore<ThreadMap, ElementOutput, cutlass::FloatRoundStyle::round_to_nearest, cute::Stride<int64_t, _1, int64_t>>;
-    using EVTD = cutlass::epilogue::threadblock::Sm80EVT<StoreD, EVT2>;
+    using EVTD = cutlass::epilogue::threadblock::Sm80EVT<StoreD, std::conditional_t<AddBeforeRound, Sum, EVT2>>;
 
     using GemmKernel = typename cutlass::gemm::kernel::DefaultGemmWithVisitor<
         ElementA, LayoutA, cutlass::ComplexTransform::kNone, AlignA,
@@ -232,11 +235,18 @@ struct FusedInt8Gemm {
         typename Accum::Arguments accum{};
         auto first = [&]() { if constexpr (Grouped) return weight_scale_args; else return accum; };
         auto last = [&]() { if constexpr (Grouped) return accum; else return weight_scale_args; };
-        typename EVTD::Arguments cb{
-            { {  { first(), {const_cast<float*>(xs), 0.f, {_1{}, _0{}, M}}, {} },
-                 last(), {} },
-              {const_cast<BiasType*>(bias), BiasType(0), {_0{}, _1{}, N}}, {} },
-            {D, {output_stride, _1{}, M * output_stride}} };
+        typename EVT2::Arguments product{
+            { { first(), {const_cast<float*>(xs), 0.f, {_1{}, _0{}, M}}, {} }, last(), {} },
+            {const_cast<BiasType*>(bias), BiasType(0), {_0{}, _1{}, N}}, {} };
+        // The adapter already occupies D. Load and store the same columns at the full row pitch.
+        auto result = [&]() {
+            if constexpr (AddBeforeRound) {
+                return typename Sum::Arguments{product, {D, ElementOutput(0), {output_stride, _1{}, M * output_stride}}, {}};
+            } else {
+                return product;
+            }
+        };
+        typename EVTD::Arguments cb{result(), {D, {output_stride, _1{}, M * output_stride}} };
         return comfy_cutlass::launch_universal<Gemm>(
             A, B, cb, M, N, K, stream);
     }
@@ -474,11 +484,14 @@ bool dispatch_fused_residual(const int8_t* A, const int8_t* B, const float* xs, 
 extern "C" {
 // Identity swizzles only: Stream-K may allocate more workspace than the tile owns.
 bool dk_grouped_bf16_tile(const int8_t* a, const int8_t* b, const float* rows, const float* channels,
-                          const float* bias, void* out, int m, int n, int k, int stride, cudaStream_t stream) {
+                          const float* bias, void* out, int m, int n, int k, int stride, bool add, cudaStream_t stream) {
     using Swizzle = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>;
-    using Wide = FusedInt8Gemm<cutlass::bfloat16_t,128,256,64,64,64,64,3,cutlass::arch::Sm80,false,16,Swizzle,true>;
-    using Narrow = FusedInt8Gemm<cutlass::bfloat16_t,128,128,64,64,64,64,4,cutlass::arch::Sm80,false,16,Swizzle,true>;
-    auto run = wave_guard(m, n, 0) == 0 ? Wide::run_strided : Narrow::run_strided;
+    auto select = [&](auto mode) {
+        using Wide = FusedInt8Gemm<cutlass::bfloat16_t,128,256,64,64,64,64,3,cutlass::arch::Sm80,false,16,Swizzle,true,decltype(mode)::value>;
+        using Narrow = FusedInt8Gemm<cutlass::bfloat16_t,128,128,64,64,64,64,4,cutlass::arch::Sm80,false,16,Swizzle,true,decltype(mode)::value>;
+        return wave_guard(m, n, 0) == 0 ? Wide::run_strided : Narrow::run_strided;
+    };
+    auto run = add ? select(std::true_type{}) : select(std::false_type{});
     return run(a, b, rows, channels, bias, static_cast<cutlass::bfloat16_t*>(out), m, n, k, stride, stream);
 }
 
