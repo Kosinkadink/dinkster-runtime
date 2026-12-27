@@ -182,6 +182,8 @@ class DinksterWanSampler(_DiffusionRanks):
         granted_devices: int | None = None,
         backends: Sequence[DinksterBackend] | None = None,
         strategy: str = "auto",
+        attention_schedule: str | None = None,
+        attention_report: Callable[[str], None] | None = None,
         cancelled: Callable[[], bool] | None = None,
         progress: Callable[[int, int], None] | None = None,
         dispatch: Callable[[RankPlan], None] | None = None,
@@ -211,7 +213,7 @@ class DinksterWanSampler(_DiffusionRanks):
         neg = prompt(negative) if negative is not None and cfg != 1 else None
         latent = (ctypes.c_float * (channels * frames * height * width))()
         events = _SampleEvents(cancelled, progress, dispatch)
-        with self._lock:
+        with self._lock, self._attention(attention_schedule, attention_report):
             ranks = self._granted_ranks(granted_devices, backends)
             _bind(self._lib, "diffusion", grant, self._handle)
             rc = self._lib.dk_wan_sample_f32(

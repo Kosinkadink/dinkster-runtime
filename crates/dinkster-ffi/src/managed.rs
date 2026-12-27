@@ -734,7 +734,7 @@ fn diffusion(
     accepts(path)?;
     let mut engine = spawn_diffusion(&running, backends, path, adapters)?;
     ensure!(engine.resting().family_kind() == family, "Expected a {family:?} checkpoint");
-    Ok(DkDiffusionHandle { window_layers: Vec::new(), execution: Execution::managed(engine) })
+    Ok(DkDiffusionHandle { window_layers: Vec::new(), attention: None, execution: Execution::managed(engine) })
 }
 
 /// `dk_flux_sampler_create` under a grant that declared `checkpoint` as
@@ -858,7 +858,7 @@ pub unsafe extern "C" fn dk_managed_diffusion_add_replica(
     })())
 }
 
-fn status(result: Result<()>) -> i32 {
+pub(crate) fn status(result: Result<()>) -> i32 {
     match result {
         Ok(()) => 0,
         Err(error) => {
