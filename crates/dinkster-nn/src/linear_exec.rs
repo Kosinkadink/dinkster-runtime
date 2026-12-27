@@ -273,11 +273,7 @@ pub fn prewarm_linear(backend: &CudaBackend, spec: &LinearSpec, m: usize) -> Res
     }
     let prewarm_tiles = |bias| -> Result<()> {
         let cols = dequant_columns(m, spec.in_features, spec.out_features)?;
-        let code = if cols < spec.out_features {
-            backend.column_tile_gemm_code(DType::BF16)
-        } else {
-            DType::BF16.gemm_code()
-        };
+        let code = backend.column_tile_gemm_code(DType::BF16);
         for width in [cols, spec.out_features % cols] {
             if width != 0 {
                 let _ = backend.prewarm_gemm(m, width, spec.in_features, code, bias);
@@ -588,10 +584,12 @@ unsafe fn gemm_target(
     }
 }
 
-/// `gemm_float_beta` for a dense weight matrix and for a column tile of a decoded one: the
-/// plan (`column_tile_gemm_code`) rounds a BF16 output once, after the whole dot product and
-/// `beta * c`, where the type's default plan may round partial sums along `k` and so lose
-/// what the next partial sum would keep. `f32_ws` is `gemm_float_beta`'s.
+/// `gemm_float_beta` for a dense weight matrix and for a decoded one, whole or a column tile
+/// of it: the plan (`column_tile_gemm_code`) rounds a BF16 output once, after the whole dot
+/// product and `beta * c`, where the type's default plan may round partial sums along `k` and
+/// so lose what the next partial sum would keep. Where the default plan splits the sum depends
+/// on `m` and `n`, so with it a row's output would change with the rows computed beside it
+/// and with the width of a tile. `f32_ws` is `gemm_float_beta`'s.
 #[allow(clippy::too_many_arguments)]
 unsafe fn gemm_round_once(
     backend: &CudaBackend,
@@ -2885,7 +2883,7 @@ pub unsafe fn exec_linear_with_workspace(
                     k as i64,
                     stream,
                 );
-                gemm_float_beta(
+                gemm_round_once(
                     backend,
                     x_eff,
                     scratch.c_i32 as *const c_void,
@@ -3195,7 +3193,7 @@ pub unsafe fn exec_linear_with_workspace(
                         k as i64,
                         stream,
                     );
-                    gemm_float_beta(
+                    gemm_round_once(
                         backend,
                         x_eff,
                         scratch.c_i32 as *const c_void,
@@ -3355,7 +3353,7 @@ pub unsafe fn exec_linear_with_workspace(
                 ) {
                     bail!("dk_gguf_dequant_tile failed for ggml_type={ggml_type}, N={n}, K={k}");
                 }
-                gemm_float_beta(
+                gemm_round_once(
                     backend,
                     x_eff,
                     scratch.c_i32 as *const c_void,
@@ -3776,7 +3774,7 @@ pub unsafe fn exec_linear_with_workspace(
                     k as i64,
                     stream,
                 );
-                gemm_float_beta(
+                gemm_round_once(
                     backend,
                     x_for_main,
                     scratch.c_i32 as *const c_void,
@@ -4884,13 +4882,14 @@ mod tests {
         Ok(())
     }
 
-    /// A dense BF16 layer rounds once, after its whole dot product. Every input row holds
-    /// 4096 and 1 in its first half and 1, -4096 and 1 in its second, and the weights are
-    /// ones, so every product is 3; a half's sum rounded to BF16 on its own loses its ones,
-    /// and the type's default plan sums the halves apart at this size. Written, and added to
-    /// a residual after and before rounding, without and with a bias.
+    /// A BF16 layer rounds once, after its whole dot product, with dense weights and with FP8
+    /// weights decoded whole to BF16. Every input row holds 4096 and 1 in its first half and
+    /// 1, -4096 and 1 in its second, and the weights are ones, so every product is 3; a
+    /// half's sum rounded to BF16 on its own loses its ones, and the type's default plan sums
+    /// the halves apart at this size. Written, and added to a residual after and before
+    /// rounding, without and with a bias.
     #[test]
-    fn a_dense_bf16_layer_rounds_after_its_whole_dot_product() {
+    fn a_bf16_layer_rounds_after_its_whole_dot_product() {
         let _device = dinkster_hal::device_test_guard();
         if CudaBackend::device_count() == 0 {
             return;
@@ -4909,27 +4908,52 @@ mod tests {
         let (o_w, o_b) = (m * k * 2, m * k * 2 + n * k * 2);
         let o_out = o_b + n * 2;
         let o_act = o_out + m * n * 2;
-        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, o_act + m * n * 2).unwrap();
+        let o_fp8 = o_act + m * n * 2;
+        let o_scale = o_fp8 + n * k;
+        let o_decoded = o_scale + 256;
+        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, o_decoded + n * k * 2).unwrap();
         let s = be.compute_stream();
         ws.upload_slice(0, &row.repeat(m), s).unwrap();
         ws.upload_slice(o_w, &vec![bf16::ONE; n * k], s).unwrap();
         ws.upload_slice(o_b, &vec![bf16::ONE; n], s).unwrap();
+        // 0x38 is one in FP8 E4M3.
+        ws.upload_slice(o_fp8, &vec![0x38u8; n * k], s).unwrap();
+        ws.upload_slice(o_scale, &[1.0f32], s).unwrap();
         let scratch = LinearScratch {
             q_act_i8: std::ptr::null_mut(),
             row_scales: std::ptr::null_mut(),
-            c_i32: std::ptr::null_mut(),
+            c_i32: ws.ptr_offset(o_decoded).cast(),
             act_buf: ws.ptr_offset(o_act),
         };
         let mut wrong = Vec::new();
-        for (bias_off, bias) in [(None, 0.0), (Some(o_b), 1.0)] {
-            let spec = LinearSpec {
-                out_features: n,
-                in_features: k,
-                encoding: LinearEncoding::Dense {
+        for (weights, bias_off, bias) in [
+            ("dense", None, 0.0),
+            ("dense", Some(o_b), 1.0),
+            ("FP8", None, 0.0),
+            ("FP8", Some(o_b), 1.0),
+        ] {
+            let encoding = if weights == "dense" {
+                LinearEncoding::Dense {
                     dtype: DType::BF16,
                     w_off: o_w,
                     bias_off,
-                },
+                }
+            } else {
+                LinearEncoding::Fp8E4M3 {
+                    w_off: o_fp8,
+                    w_scale_f32_off: o_scale,
+                    w_scale_is_scalar: true,
+                    input_scale_f32_off: None,
+                    bias_f32_off: None,
+                    bias_out_off: bias_off,
+                    full_precision_mm: true,
+                    svd: None,
+                }
+            };
+            let spec = LinearSpec {
+                out_features: n,
+                in_features: k,
+                encoding,
             };
             for (epilogue, residual) in [
                 (EpilogueMode::None, 0.0),
@@ -4964,7 +4988,7 @@ mod tests {
                 if let Some(first) = got.iter().find(|v| v.to_f32() != want) {
                     let off = got.iter().filter(|v| v.to_f32() != want).count();
                     wrong.push(format!(
-                        "{epilogue:?} with bias {bias}: {off} of {} outputs are not {want}, the first is {first}",
+                        "{weights} weights, {epilogue:?} with bias {bias}: {off} of {} outputs are not {want}, the first is {first}",
                         m * n
                     ));
                 }
