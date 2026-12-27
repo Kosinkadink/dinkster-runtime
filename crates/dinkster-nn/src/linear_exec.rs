@@ -1730,6 +1730,52 @@ unsafe fn exec_linear_f32_acts(
     let stream = backend.compute_stream();
     let n = spec.out_features;
     let k = spec.in_features;
+    let act_mode = match input_act {
+        InputAct::None => 0,
+        InputAct::GeluTanh => 1,
+        InputAct::SwiGlu => 2,
+        InputAct::RmsNorm => 3,
+    };
+    if let LinearEncoding::W4A8ConvRot {
+        bits: bits @ (3 | 5 | 6), group_size, convrot_groupsize: 256,
+        w_q4_off, s_rel_e4m3_off, s_channel_f32_off, codebook_f32_off,
+        bias_f32_off, svd: None, ..
+    } = spec.encoding {
+        if k > 16384 || (input_act == InputAct::RmsNorm && rms_w_ptr.is_null()) {
+            bail!("Unsupported FP32 ConvRot input for W{bits}A8 at K={k}");
+        }
+        let residual = match epilogue {
+            EpilogueMode::None => std::ptr::null(),
+            EpilogueMode::AddResidual | EpilogueMode::AddBeforeRound => residual_in_out.cast_const(),
+            other => bail!("a layer over FP32 activations has no {other:?} epilogue"),
+        };
+        let weight = base_u8.add(w_q4_off);
+        crate::weights_in_use(weight.cast(), stream)?;
+        // FP32 callers reserve a product tile, not necessarily a whole sequence of INT8 rows.
+        // Keep the quantized rows and their scales together inside that tile.
+        let tile = F32_ACTS_TILE_BYTES / (k + 4);
+        let codes = scratch.c_i32.cast::<i8>();
+        let scales = codes.add(tile.min(m) * k).cast::<f32>();
+        let stride = if input_act == InputAct::SwiGlu { 2 * k } else { k };
+        for start in (0..m).step_by(tile) {
+            let count = tile.min(m - start) as i64;
+            launch_quantize_int8_rowwise_convrot64_kernel(
+                x.cast::<f32>().add(start * stride).cast(), codes.cast(), scales.cast(),
+                count, k as i64, 256, DType::F32.gemm_code(), false, act_mode, 0,
+                rms_w_ptr, rms_eps, stream,
+            );
+            dinkster_kernels::dk_grouped_int8_mma(
+                codes, scales, weight, base_u8.add(s_rel_e4m3_off), base_u8.add(s_channel_f32_off).cast(),
+                codebook_f32_off.map_or(std::ptr::null(), |o| base_u8.add(o).cast()),
+                bias_f32_off.map_or(std::ptr::null(), |o| base_u8.add(o).cast()),
+                if residual.is_null() { residual } else { residual.cast::<f32>().add(start * n).cast() },
+                std::ptr::null(), std::ptr::null(), out.cast::<f32>().add(start * n).cast(),
+                DType::F32.gemm_code(), count, n as i64, k as i64, group_size as i32, bits as i32,
+                epilogue as i32, stream,
+            )?;
+        }
+        return Ok(());
+    }
     // An AWQ checkpoint scales each input column before its 4-bit product.
     let col_scale = match &spec.encoding {
         LinearEncoding::NvFp4 {
@@ -1755,12 +1801,6 @@ unsafe fn exec_linear_f32_acts(
             bail!("sibling layers with a scale per input column of their own do not run over FP32 activations")
         }
         _ => std::ptr::null(),
-    };
-    let act_mode = match input_act {
-        InputAct::None => 0,
-        InputAct::GeluTanh => 1,
-        InputAct::SwiGlu => 2,
-        InputAct::RmsNorm => 3,
     };
     let x = x as *const f32;
     let input_bytes = (m * k * 4 + 255) & !255;
@@ -3791,12 +3831,13 @@ pub unsafe fn exec_linear(
             )
         }
         LinearEncoding::W4A8ConvRot {
+            bits,
             group_size,
             convrot_groupsize,
             w_q4_off,
             s_rel_e4m3_off,
             s_channel_f32_off,
-            codebook16_f32_off,
+            codebook_f32_off,
             bias_f32_off,
             bias_out_off,
             svd,
@@ -3896,7 +3937,7 @@ pub unsafe fn exec_linear(
             let w_q4_ptr = base_u8.add(*w_q4_off);
             let s_rel_ptr = base_u8.add(*s_rel_e4m3_off);
             let s_chan_ptr = base_u8.add(*s_channel_f32_off) as *const f32;
-            let cb_ptr = base_u8.add(*codebook16_f32_off) as *const f32;
+            let cb_ptr = codebook_f32_off.map_or(std::ptr::null(), |off| base_u8.add(off).cast::<f32>());
             let b_f32_ptr = bias_f32_off
                 .map(|o| base_u8.add(o) as *const f32)
                 .unwrap_or(std::ptr::null());
@@ -3904,8 +3945,23 @@ pub unsafe fn exec_linear(
                 .map(|o| base_u8.add(o) as *const c_void)
                 .unwrap_or(std::ptr::null());
 
-            // Fast path 1 (M <= 128 or large N*K): on-the-fly W4 -> smem INT8 + m16n8k32.s32.s8.s8.s32 Tensor Core MMA!
-            if (m <= 128 || n * k > (24 << 20)) && *group_size == 16 && (k & 31) == 0 {
+            // Multi-plane rows must never reach the nibble unpacker or its full-matrix scratch.
+            if *bits != 4 || ((m <= 128 || n * k > (24 << 20)) && *group_size == 16 && (k & 31) == 0) {
+                let run_mma = |residual, gate, segments, dst, mode| -> Result<bool> {
+                    if *bits == 4 {
+                        return Ok(dk_w4a8_mma_gemm(
+                            scratch.q_act_i8, scratch.row_scales, w_q4_ptr, s_rel_ptr, s_chan_ptr,
+                            cb_ptr, b_f32_ptr, residual, gate, segments, dst, act_dtype.gemm_code(),
+                            m as i64, n as i64, k as i64, *group_size as i32, mode, stream,
+                        ));
+                    }
+                    dinkster_kernels::dk_grouped_int8_mma(
+                        scratch.q_act_i8, scratch.row_scales, w_q4_ptr, s_rel_ptr, s_chan_ptr,
+                        cb_ptr, b_f32_ptr, residual, gate, segments, dst, act_dtype.gemm_code(),
+                        m as i64, n as i64, k as i64, *group_size as i32, *bits as i32, mode, stream,
+                    )?;
+                    Ok(true)
+                };
                 if let Some(sv) = svd {
                     let (epi_dst, beta, post) = gemm_target(
                         epilogue,
@@ -3915,30 +3971,17 @@ pub unsafe fn exec_linear(
                         m * n * act_dtype.byte_size(),
                         stream,
                     )?;
-                    if dk_w4a8_mma_gemm(
-                        scratch.q_act_i8,
-                        scratch.row_scales,
-                        w_q4_ptr,
-                        s_rel_ptr,
-                        s_chan_ptr,
-                        cb_ptr,
-                        b_f32_ptr,
-                        std::ptr::null(),
+                    if run_mma(
+                        if beta != 0.0 { epi_dst.cast_const() } else { std::ptr::null() },
                         std::ptr::null(),
                         std::ptr::null(),
                         epi_dst,
-                        act_dtype.gemm_code(),
-                        m as i64,
-                        n as i64,
-                        k as i64,
-                        *group_size as i32,
                         if beta != 0.0 {
                             EpilogueMode::AddBeforeRound as i32
                         } else {
                             EpilogueMode::None as i32
                         },
-                        stream,
-                    ) {
+                    )? {
                         accumulate_svd_residual_gemm(
                             backend,
                             sv,
@@ -3964,26 +4007,13 @@ pub unsafe fn exec_linear(
                             stream,
                         );
                     }
-                } else if dk_w4a8_mma_gemm(
-                    scratch.q_act_i8,
-                    scratch.row_scales,
-                    w_q4_ptr,
-                    s_rel_ptr,
-                    s_chan_ptr,
-                    cb_ptr,
-                    b_f32_ptr,
+                } else if run_mma(
                     residual_in_out as *const c_void,
                     gate_or_scale,
                     seg_ids,
                     out,
-                    act_dtype.gemm_code(),
-                    m as i64,
-                    n as i64,
-                    k as i64,
-                    *group_size as i32,
                     epilogue as i32,
-                    stream,
-                ) {
+                )? {
                     return Ok(());
                 }
             }
@@ -4381,12 +4411,13 @@ pub unsafe fn exec_linear_gemv_m1(
             )
         }
         LinearEncoding::W4A8ConvRot {
+            bits: 4,
             group_size,
             convrot_groupsize,
             w_q4_off,
             s_rel_e4m3_off,
             s_channel_f32_off,
-            codebook16_f32_off,
+            codebook_f32_off: Some(codebook_f32_off),
             bias_out_off,
             svd,
             ..
@@ -4421,7 +4452,7 @@ pub unsafe fn exec_linear_gemv_m1(
                 base_u8.add(*w_q4_off),
                 base_u8.add(*s_rel_e4m3_off),
                 base_u8.add(*s_channel_f32_off) as *const f32,
-                base_u8.add(*codebook16_f32_off) as *const f32,
+                base_u8.add(*codebook_f32_off) as *const f32,
                 b_ptr,
                 residual_bf16 as *const c_void,
                 out_bf16,
