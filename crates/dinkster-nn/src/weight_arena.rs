@@ -2290,7 +2290,7 @@ impl WeightArena {
             // The weights are placed, so an arena that was parked is no longer: the merge
             // on arrival below does nothing for a parked arena.
             self.parked = false;
-            self.sync_on_arrival_resident(false).map_err(Unplaced::failed)?;
+            self.sync_on_arrival_resident(false, None).map_err(Unplaced::failed)?;
             // Said at each such change, traced or not: whoever runs a model whose step time
             // changed should be able to tell why.
             let op = self.by_op.as_ref().unwrap();
@@ -2354,7 +2354,7 @@ impl WeightArena {
         }
         // As above: placed weights are merged, a parked arena's are not.
         self.parked = false;
-        self.sync_on_arrival_resident(false).map_err(Unplaced::failed)?;
+        self.sync_on_arrival_resident(false, Some(&before)).map_err(Unplaced::failed)?;
         self.settle();
         if self.by_op.is_some() != old_by_op || self.resident_prefix() != old_res_prefix {
             self.timing.warmed = false;
@@ -4065,7 +4065,7 @@ impl WeightArena {
     }
 
     pub(crate) fn refresh_on_arrival(&mut self, force_refresh: bool) -> Result<()> {
-        let result = self.sync_on_arrival_resident(force_refresh);
+        let result = self.sync_on_arrival_resident(force_refresh, None);
         self.staged.get_mut().unwrap().take();
         if result.is_err() {
             self.discard_failed_placement()?;
@@ -4075,7 +4075,11 @@ impl WeightArena {
 
     /// Syncs resident layers on the device with the active `OnArrivalPlan` after initial
     /// installation (`force_refresh = true`) or after a `WeightArena::apply` residency change.
-    fn sync_on_arrival_resident(&mut self, force_refresh: bool) -> Result<()> {
+    fn sync_on_arrival_resident(
+        &mut self,
+        force_refresh: bool,
+        before: Option<&[usize]>,
+    ) -> Result<()> {
         if self.parked {
             return Ok(());
         }
@@ -4175,7 +4179,10 @@ impl WeightArena {
                 let pfx = self.prefix[i];
                 for s in &oa.sites_by_block[i] {
                     if s.span_end <= pfx {
-                        if force_refresh || !oa.resident_merged[s.site_idx] {
+                        // load_placed already copied the base beyond the old prefix.
+                        // A site crossing that boundary can still hold merged bytes.
+                        let fresh = before.is_some_and(|old| s.span_start >= old[i]);
+                        if force_refresh || (!fresh && !oa.resident_merged[s.site_idx]) {
                             refreshes.push((i, s.span_start, s.span_end));
                         }
                     } else {
