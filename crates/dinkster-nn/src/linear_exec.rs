@@ -5115,6 +5115,115 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// An MXFP8 product a GPU multiplies natively gives a row the same output whatever rows
+    /// are multiplied beside it, so GPUs that each hold a share of a sequence compute what
+    /// one computes for all of it. The type's default plan sums in parts at some row counts
+    /// and not at others. A GPU without the native product has nothing to check here.
+    #[test]
+    fn an_mxfp8_product_gives_a_row_the_same_output_beside_other_rows() -> Result<()> {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(1 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        let stream = be.compute_stream();
+        let (m, n, k) = (512usize, 3072usize, 12288usize);
+        let mut state = 2374u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        // FP8 E4M3 weights from 1/8 to 15 of either sign, and inputs from -2 to 2.
+        let weights: Vec<u8> =
+            (0..n * k).map(|_| (next() & 0x80 | (4 + (next() >> 3) % 7) << 3 | next() & 7) as u8).collect();
+        let rows: Vec<bf16> =
+            (0..m * k).map(|_| bf16::from_f32(next() as f32 / (1u32 << 22) as f32 - 2.0)).collect();
+        let bias: Vec<bf16> = (0..n).map(|_| bf16::from_f32(next() as f32 / (1u32 << 22) as f32 - 2.0)).collect();
+        let o_e8m0 = n * k;
+        let o_bias = o_e8m0 + n * k / 32;
+        let o_x = o_bias + n * 2;
+        let o_out = o_x + m * k * 2;
+        let o_fp8_rows = o_out + m * n * 2;
+        let o_act = o_fp8_rows + m * k;
+        let o_scratch = o_act + m * k * 2;
+        let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, o_scratch + n * k * 2)?;
+        ws.upload_slice(0, &weights, stream)?;
+        // A scale of two to the power zero for every 32 weights, in either order of blocks.
+        ws.upload_slice(o_e8m0, &vec![127u8; n * k / 32], stream)?;
+        ws.upload_slice(o_bias, &bias, stream)?;
+        let spec = LinearSpec {
+            out_features: n,
+            in_features: k,
+            encoding: LinearEncoding::MxFp8 {
+                w_e4m3_off: 0,
+                scale_e8m0_off: o_e8m0,
+                swizzled_scale_off: o_e8m0,
+                bias_f32_off: None,
+                bias_out_off: Some(o_bias),
+                svd: None,
+            },
+        };
+        let scratch = LinearScratch {
+            q_act_i8: ws.ptr_offset(o_fp8_rows).cast(),
+            row_scales: std::ptr::null_mut(),
+            c_i32: ws.ptr_offset(o_scratch).cast(),
+            act_buf: ws.ptr_offset(o_act),
+        };
+        // The library has a plan for the product only on a GPU that multiplies it natively.
+        let native = unsafe {
+            be.gemm_mxfp8_bf16_raw(
+                ws.ptr_offset(o_fp8_rows),
+                ws.ptr_offset(0),
+                ws.ptr_offset(o_e8m0),
+                ws.ptr_offset(o_e8m0),
+                ws.ptr_offset(o_bias),
+                ws.ptr_offset(o_out),
+                m / 2,
+                n,
+                k,
+                1.0,
+                0.0,
+            )
+        };
+        be.sync_compute()?;
+        if native.is_err() {
+            return Ok(());
+        }
+        let run = |share: std::ops::Range<usize>| -> Result<Vec<bf16>> {
+            ws.upload_slice(o_x, &rows[share.start * k..share.end * k], stream)?;
+            unsafe {
+                exec_linear(
+                    &be,
+                    &spec,
+                    ws.ptr_offset(0),
+                    ws.ptr_offset(o_x),
+                    share.len(),
+                    DType::BF16,
+                    InputAct::None,
+                    std::ptr::null(),
+                    0.0,
+                    EpilogueMode::None,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ws.ptr_offset(o_out),
+                    &scratch,
+                )?;
+            }
+            be.sync_compute()?;
+            ws.download_vec::<bf16>(o_out, share.len() * n)
+        };
+        let together = run(0..m)?;
+        let mut shares = run(0..m / 2)?;
+        shares.extend(run(m / 2..m)?);
+        let differing = together.iter().zip(&shares).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(differing, 0, "of {} outputs", m * n);
+        Ok(())
+    }
+
     /// A residual of 0.3 of the BF16 step at each output survives `AddBeforeRound`: the sum
     /// rounds once, so part of the outputs move one step away from zero and none move
     /// further. Added after the layer rounds, it would move none. For a dense layer without
