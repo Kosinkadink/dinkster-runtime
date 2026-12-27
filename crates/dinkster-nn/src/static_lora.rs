@@ -677,8 +677,8 @@ impl StaticLoraArenaController {
 
     /// Gives the LoRA factors on the device and the merge scratch back now; returns the
     /// bytes freed.
-    pub(crate) fn release_scratch(&mut self) -> usize {
-        self.ws.release().unwrap_or(0) + self.dev_factors.release().unwrap_or(0)
+    pub(crate) fn release_scratch(&mut self) -> Result<usize> {
+        Ok(self.ws.release()? + self.dev_factors.release()?)
     }
 
     pub(crate) fn on_arrival_plan_mut(

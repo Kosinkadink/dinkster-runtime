@@ -49,12 +49,25 @@ struct State {
     /// Set once the model first uses or parks the weights. Until then the caller is still
     /// filling them, and they hold nothing worth copying to the host.
     filled: bool,
+    failed_wait: bool,
 }
 
 struct Shared {
     backend: Arc<CudaBackend>,
     len: usize,
     state: Mutex<State>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        if st.failed_wait && crate::weight_arena::wait_for_weights(&self.backend).is_err() {
+            if let Place::Device(range) = &mut st.place {
+                range.retain_after_failed_wait(None);
+            }
+            std::mem::forget(st.host.take());
+        }
+    }
 }
 
 impl Shared {
@@ -67,7 +80,9 @@ impl Shared {
         if range.mapped_bytes() == 0 {
             return Ok(0);
         }
-        self.backend.sync_all()?;
+        st.failed_wait = true;
+        crate::weight_arena::wait_for_weights(&self.backend)?;
+        st.failed_wait = false;
         if st.host.is_none() {
             if host_copy_is_uncounted(&self.backend) {
                 return Err(UncountedHostCopy { bytes: self.len }.into());
@@ -83,7 +98,13 @@ impl Shared {
                 self.backend.dma_stream(),
                 pinned,
             )?;
-            self.backend.sync_dma()?;
+            if let Err(e) = self.backend.sync_dma() {
+                st.failed_wait = true;
+                // The device can still be writing the destination. Do not publish it
+                // as a valid host copy or free it while the transfer may be in flight.
+                std::mem::forget(buf);
+                return Err(e);
+            }
             st.host = Some(buf);
         }
         Ok(range.unmap_all())
@@ -115,14 +136,17 @@ impl Shared {
 }
 
 impl VramReclaimer for Shared {
-    fn reclaim(&self, _bytes: usize, _idle: bool) -> usize {
+    fn reclaim(&self, _bytes: usize, _idle: bool) -> Result<usize> {
         let Ok(mut st) = self.state.try_lock() else {
-            return 0;
+            return Ok(0);
         };
         if st.pins > 0 || !st.filled || self.backend.is_capturing_graph() {
-            return 0;
+            return Ok(0);
         }
-        self.unload(&mut st).unwrap_or(0)
+        match self.unload(&mut st) {
+            Err(e) if e.is::<UncountedHostCopy>() => Ok(0),
+            result => result.map_err(|e| e.context("unloading resident weights")),
+        }
     }
 }
 
@@ -155,6 +179,7 @@ impl ResidentWeights {
                 host: None,
                 pins: 0,
                 filled: false,
+                failed_wait: false,
             }),
         });
         let weak: std::sync::Weak<dyn VramReclaimer> = Arc::downgrade(&shared) as _;

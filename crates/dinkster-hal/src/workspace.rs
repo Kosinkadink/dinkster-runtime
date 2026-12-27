@@ -21,7 +21,7 @@ struct IdleWorkspace {
 }
 
 impl VramReclaimer for IdleWorkspace {
-    fn reclaim_idle_scratch(&self) -> usize {
+    fn reclaim_idle_scratch(&self) -> Result<usize> {
         self.give_way()
     }
 
@@ -33,16 +33,26 @@ impl VramReclaimer for IdleWorkspace {
             .map_or(0, VmmAllocation::mapped_bytes)
     }
 
-    fn reclaim(&self, _bytes: usize, _idle: bool) -> usize {
-        0
+    fn reclaim(&self, _bytes: usize, _idle: bool) -> Result<usize> {
+        Ok(0)
     }
 
-    fn give_way(&self) -> usize {
-        let Some(mut alloc) = self.slot.lock().unwrap().take() else {
-            return 0;
+    fn give_way(&self) -> Result<usize> {
+        let mut slot = self.slot.lock().unwrap();
+        let Some(alloc) = slot.as_mut() else {
+            return Ok(0);
         };
-        let _ = alloc.backend().sync_all();
-        alloc.unmap()
+        // Taking the allocation before the wait would unmap it on error via Drop.
+        alloc.wait_before_release().map_err(|e| e.context("waiting for idle workspace"))?;
+        Ok(slot.take().unwrap().unmap())
+    }
+}
+
+impl VmmAllocation {
+    fn wait_before_release(&mut self) -> Result<()> {
+        let result = queued_work_finished(self.backend());
+        self.failed_wait = result.is_err();
+        result
     }
 }
 
@@ -403,7 +413,7 @@ impl ManagedWorkspace {
                 return Ok(false);
             }
         }
-        queued_work_finished(&backend)?;
+        self.mem.wait_before_release()?;
         self.mem.unmap();
         Ok(true)
     }
@@ -490,7 +500,7 @@ impl ManagedWorkspace {
         if self.mem.is_unmapped() {
             return Ok(0);
         }
-        self.mem.backend().sync_all()?;
+        self.mem.wait_before_release()?;
         Ok(self.mem.unmap())
     }
 }
@@ -511,6 +521,46 @@ mod tests {
         /// Set to make the next wait for queued device work on this thread report a failure.
         pub(super) static QUEUED_WORK_FAILS: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn graph_upload_stops_at_failed_idle_wait_even_after_partial_reclaim() {
+        let _device = crate::device_test_guard();
+        let be = CudaBackend::open_kind(BackendKind::Cpu, 0, 1 << 30).unwrap();
+        let page = be.pool().page_bytes(&be);
+        let mut later = ManagedWorkspace::with_bytes(&be, page).unwrap();
+        let mut failed = ManagedWorkspace::with_bytes(&be, page).unwrap();
+        later.leave_idle();
+        failed.leave_idle();
+        let before = be.allocated_vram_bytes();
+        be.upload_block_graph(|| 0).unwrap();
+        let error = be.upload_block_graph(|| -7).unwrap_err();
+        assert!(error.to_string().contains("-7"));
+        assert_eq!(be.allocated_vram_bytes(), before);
+
+        // A smaller release before the failed wait must not authorize a retry.
+        let pool = be.pool();
+        let reclaimed = pool.stats().reclaimed_bytes;
+        pool.set_host_reclaimer(Some(Arc::new(|_| 1)));
+        QUEUED_WORK_FAILS.set(true);
+        let mut attempts = [-2].into_iter();
+        let result = be.upload_block_graph(|| attempts.next().unwrap());
+        pool.set_host_reclaimer(None);
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("idle workspace") && error.contains("queued"), "{error}");
+        assert_eq!(pool.stats().reclaimed_bytes, reclaimed + 1);
+        assert_eq!(be.allocated_vram_bytes(), before);
+        assert!(failed.mapped_bytes() >= page && later.mapped_bytes() >= page);
+
+        let mut attempts = [-2, 0].into_iter();
+        be.upload_block_graph(|| attempts.next().unwrap()).unwrap();
+        assert!(failed.is_unmapped());
+        assert!(later.mapped_bytes() >= page);
+        let mut attempts = [-2, -2].into_iter();
+        assert!(be.upload_block_graph(|| attempts.next().unwrap()).is_err());
+        assert!(later.is_unmapped());
+        let mut attempts = [-2].into_iter();
+        assert!(be.upload_block_graph(|| attempts.next().unwrap()).is_err());
     }
 
     /// The flags of the mapping that holds `address`, when one does.

@@ -564,17 +564,19 @@ impl VramReclaimer for SharedArena {
         }
     }
 
-    fn reclaim(&self, bytes: usize, idle: bool) -> usize {
+    fn reclaim(&self, bytes: usize, idle: bool) -> Result<usize> {
         match self.0.try_lock() {
-            Ok(mut arena) => arena.reclaim(bytes, idle),
-            Err(_) => 0,
+            Ok(mut arena) => arena
+                .reclaim(bytes, idle)
+                .map_err(|e| e.context("shrinking weight arena")),
+            Err(_) => Ok(0),
         }
     }
 
-    fn give_way(&self) -> usize {
+    fn give_way(&self) -> Result<usize> {
         match self.0.try_lock() {
-            Ok(mut arena) => arena.give_way(),
-            Err(_) => 0,
+            Ok(mut arena) => arena.give_way().map_err(|e| e.context("parking weight arena")),
+            Err(_) => Ok(0),
         }
     }
 
@@ -2139,7 +2141,7 @@ impl WeightArena {
                     )
                 });
             let Some(next) = next else {
-                self.park_unplaced();
+                self.park_unplaced()?;
                 return Err(unplaced.error);
             };
             cur_avail = next;
@@ -2151,17 +2153,17 @@ impl WeightArena {
     /// the tails have no ring behind them, so everything goes to the host and the arena
     /// is whole again. What cannot be saved there stays on the device, where it may be the
     /// only copy; a pass then fails for want of a ring until the arena is placed again.
-    fn park_unplaced(&mut self) {
+    fn park_unplaced(&mut self) -> Result<()> {
         if !self.parked {
             self.clear_ring();
-            if self.save_to_host(|_| 0, SaveReason::Park).is_ok()
-                && self.backend.sync_dma().is_ok()
-            {
-                self.release_all();
+            match self.save_to_host(|_| 0, SaveReason::Park) {
+                Err(e) if e.is::<UncountedHostCopy>() => return Ok(()),
+                result => result?,
             }
-        } else {
-            self.release_all();
+            self.backend.sync_dma()?;
         }
+        self.release_all();
+        Ok(())
     }
 
     /// The memory to place in after the device refused a placement in `cur_avail`, or
@@ -2829,29 +2831,29 @@ impl WeightArena {
     /// Frees about `bytes` for another user of the device. Refuses during a pass and while
     /// block addresses are leased. A fully resident model starts streaming when it gives
     /// memory back: its blocks keep their addresses and what it holds is told by `epoch`.
-    fn reclaim(&mut self, bytes: usize, idle: bool) -> usize {
+    fn reclaim(&mut self, bytes: usize, idle: bool) -> Result<usize> {
         if self.parked
             || self.busy
             || self.leases.load(std::sync::atomic::Ordering::Acquire) > 0
             || self.backend.is_capturing_graph()
-            || self.backend.sync_all().is_err()
         {
-            return 0;
+            return Ok(0);
         }
+        wait_for_weights(&self.backend)?;
         // Blocks awaited by a pass that has not read them hold nothing, and the checkpoint
         // gives the others again: the model leaves whole, with nothing to copy or read.
         if self.awaits_blocks() && self.host.can_park_without_copy() {
             let held = self.held_bytes();
             self.release_all();
             HostRamPool::global().settle_idle();
-            return held;
+            return Ok(held);
         }
         // A copy of what leaves in part would be counted by no admission. The model then
         // gives way whole (`give_way`), which leaves the blocks to their checkpoint.
         if host_copy_is_uncounted(&self.backend)
             && (0..self.dev.len()).any(|i| self.on_device_alone(i) > 0)
         {
-            return 0;
+            return Ok(0);
         }
         // A refit can repack missing blocks even while yielding (for example
         // when switching to operation paging). Nothing is read from a checkpoint while
@@ -2868,48 +2870,58 @@ impl WeightArena {
         let freed = if in_place {
             self.shrink_in_place(bytes)
         } else {
-            self.shrink(bytes).unwrap_or(0)
+            self.shrink(bytes)
         };
         self.yielding = false;
         drop(hold);
+        let freed = match freed {
+            Err(e) if e.is::<dinkster_hal::DeviceMemoryRefused>()
+                || e.is::<UncountedHostCopy>()
+                || e.is::<crate::BlockWindowDoesNotFit>()
+                || e.is::<NoPageLockedStaging>() => 0,
+            result => result?,
+        };
         if in_place && freed == 0 {
-            return 0;
+            return Ok(0);
         }
         if !idle && freed > 0 && !self.parked {
             self.latch_stage_ceiling();
         }
         // Host copies this model held past the host's budget while it ran go now.
         HostRamPool::global().settle_idle();
-        freed
+        Ok(freed)
     }
 
     /// Gives all device memory back when no pass is running; the next pass puts back what
     /// then fits.
-    fn give_way(&mut self) -> usize {
+    fn give_way(&mut self) -> Result<usize> {
         if self.parked
             || self.busy
             || self.leases.load(std::sync::atomic::Ordering::Acquire) > 0
             || self.backend.is_capturing_graph()
-            || self.backend.sync_all().is_err()
         {
-            return 0;
+            return Ok(0);
         }
+        wait_for_weights(&self.backend)?;
         let mut freed = if self.backend.requires_host_grants() {
             if !self.host.can_park_without_copy() {
-                return 0;
+                return Ok(0);
             }
             let held = self.held_bytes();
             self.release_all();
             held
         } else {
-            self.park().unwrap_or(0)
+            match self.park() {
+                Err(e) if e.is::<UncountedHostCopy>() => 0,
+                result => result?,
+            }
         };
         // The asker gets the LoRA factors and the merge scratch along with the weights.
         if let Some(ctrl) = self.static_lora.as_mut() {
-            freed += ctrl.release_scratch();
+            freed += ctrl.release_scratch()?;
         }
         HostRamPool::global().settle_idle();
-        freed
+        Ok(freed)
     }
 
     /// Makes every block resident, or leaves the arena parked when that fails. No device
@@ -2928,7 +2940,7 @@ impl WeightArena {
                     unplaced.error
                 )));
             }
-            self.park_unplaced();
+            self.park_unplaced()?;
             return Err(unplaced.error);
         }
         self.read_awaited_blocks()?;
@@ -3306,29 +3318,32 @@ impl WeightArena {
     /// what leaves. The blocks that leave are read from the checkpoint by the pass that
     /// next needs them, and the others stay where they are. Returns 0 with nothing changed
     /// when that cannot be done.
-    fn shrink_in_place(&mut self, bytes: usize) -> usize {
+    fn shrink_in_place(&mut self, bytes: usize) -> Result<usize> {
         if self.by_op.is_some() || self.static_lora.is_some() || !self.host.can_park_without_copy()
         {
-            return 0;
+            return Ok(0);
         }
         let held = self.held_bytes();
         let target = held.saturating_sub(bytes).max(self.min_bytes());
         if target >= held {
-            return 0;
+            return Ok(0);
         }
         let Some(plan) = self.plan_without_reads(target) else {
-            return 0;
+            return Ok(0);
         };
-        let moved = self
-            .apply(plan, target)
-            .map_err(|unplaced| unplaced.error)
-            .and_then(|()| self.backend.sync_dma());
-        self.staged.get_mut().unwrap().take();
-        if moved.is_err() {
-            // Part way through, the host has nothing to put back: everything goes.
+        if let Err(unplaced) = self.apply(plan, target) {
+            self.parked = true;
+            if unplaced.refused.is_none() {
+                return Err(unplaced.error);
+            }
+            // A refused partial placement has no host copy to put back.
+            self.backend.sync_all()?;
             self.release_all();
+        } else {
+            self.backend.sync_dma()?;
         }
-        held.saturating_sub(self.held_bytes())
+        self.staged.get_mut().unwrap().take();
+        Ok(held.saturating_sub(self.held_bytes()))
     }
 
     /// A placement by blocks in `target` bytes for which nothing is read: each block keeps
@@ -4699,6 +4714,19 @@ impl Drop for ReadAhead {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static WEIGHT_WAIT_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn wait_for_weights(backend: &CudaBackend) -> Result<()> {
+    #[cfg(test)]
+    if WEIGHT_WAIT_FAILS.get() {
+        bail!("queued weight work did not finish");
+    }
+    backend.sync_all()
+}
+
 impl Drop for WeightArena {
     fn drop(&mut self) {
         // A pass queues prefetches onto `dma_stream` after its last block (`queue_streamed`
@@ -4707,13 +4735,79 @@ impl Drop for WeightArena {
         // of the buffers it kept for this backend's streams; after a wait that failed it
         // keeps them.
         self.read_ahead = None;
-        if !self.parked || self.pass_open || self.prefetched || self.ring.is_some() {
-            let _ = self.backend.sync_all();
+        let needs_wait = !self.parked
+            || self.pass_open
+            || self.prefetched
+            || self.ring.is_some()
+            || self.range.mapped_bytes() != 0;
+        if needs_wait && wait_for_weights(&self.backend).is_err() {
+            self.range.retain_after_failed_wait(self.ring.take());
+            std::mem::forget(self.static_lora.take());
+            std::mem::forget(self.staged.get_mut().unwrap().take());
+            self.host.note_arena_detach();
+            return;
         }
         self.host.release_sources_run_on(&self.backend);
         self.host.note_arena_detach();
         self.clear_ring();
     }
+}
+
+#[test]
+fn unresolved_weight_wait_keeps_mappings_through_drop() -> Result<()> {
+    let _device = dinkster_hal::device_test_guard();
+    if CudaBackend::device_count_for(dinkster_hal::BackendKind::Cuda) == 0 {
+        return Ok(());
+    }
+    // The failed teardown intentionally keeps memory until process exit. Isolate it
+    // so other tests on this device start with their normal pool and budget.
+    const CHILD: &str = "DK_TEST_UNRESOLVED_WEIGHT_WAIT";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("unresolved_weight_wait_keeps_mappings_through_drop")
+            .env(CHILD, "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
+    let be = CudaBackend::open_kind(dinkster_hal::BackendKind::Cuda, 0, 1 << 30)?;
+    let gran = be.vmm_granularity();
+    for persistent in [false, true] {
+        let before = be.allocated_vram_bytes();
+        let weights = ResidentWeights::alloc(&be, gran)?;
+        let mut arena = WeightArena::reserve(&be, &[2 * gran], &[2 * gran])?;
+        arena.range.map(0, gran)?;
+        let ring = VmmRing::alloc(&be, gran, gran)?;
+        arena.range.map_ring_pages(gran, &ring, 0, 1)?;
+        arena.ring = Some(ring);
+        arena.parked = false;
+        let mapped = be.allocated_vram_bytes();
+        assert_eq!(mapped, before + 3 * gran);
+        WEIGHT_WAIT_FAILS.set(true);
+        assert!(weights.park().is_err());
+        assert!(arena.reclaim(gran, false).is_err());
+        assert!(arena.give_way().is_err());
+        assert_eq!(be.allocated_vram_bytes(), mapped);
+        let calls = be.pool().stats().driver_calls;
+        WEIGHT_WAIT_FAILS.set(persistent);
+        drop(weights);
+        assert_eq!(
+            be.allocated_vram_bytes(),
+            if persistent { mapped } else { mapped - gran }
+        );
+        drop(arena);
+        if persistent {
+            // Aliases have no byte charge; unmapping one still calls the driver.
+            assert_eq!(be.pool().stats().driver_calls, calls);
+            assert_eq!(be.allocated_vram_bytes(), mapped);
+        } else {
+            assert_eq!(be.allocated_vram_bytes(), before);
+        }
+    }
+    let weak = Arc::downgrade(&be);
+    drop(be);
+    assert!(weak.upgrade().is_some());
+    Ok(())
 }
 
 #[test]
@@ -5450,11 +5544,11 @@ fn a_model_with_unequal_blocks_gives_back_device_memory_at_every_ask() -> Result
     model.reads();
 
     // With the first ask the three blocks from the third on leave.
-    assert!(model.arena.reclaim(10 * mib, true) >= 10 * mib);
+    assert!(model.arena.reclaim(10 * mib, true)? >= 10 * mib);
     assert_eq!(model.resident(), [true, true, false, false, false]);
     // The best fit now would be the first block and the last, and the last has left.
     let held = model.arena.held_bytes();
-    assert!(model.arena.reclaim(20 * mib, true) >= 20 * mib);
+    assert!(model.arena.reclaim(20 * mib, true)? >= 20 * mib);
     assert!(model.arena.held_bytes() <= held - 20 * mib);
     assert_eq!(model.resident(), [true, false, false, false, false]);
     assert_eq!(model.reads(), [0; 5]);
@@ -5473,7 +5567,7 @@ fn a_model_with_unequal_blocks_gives_back_device_memory_at_every_ask() -> Result
     model.be.sync_all()?;
     assert_eq!(model.resident(), [false, false, true, false, true]);
     model.reads();
-    assert!(model.arena.reclaim(24 * mib, true) >= 24 * mib);
+    assert!(model.arena.reclaim(24 * mib, true)? >= 24 * mib);
     assert_eq!(model.resident(), [false, false, true, false, false]);
     assert_eq!(model.reads(), [0; 5]);
     model.run_pass()?;
@@ -5716,7 +5810,7 @@ fn ring_mappings_refused_part_way_are_made_again_by_the_next_pass() -> Result<()
     let before = ring_pages_mapped_in_tests();
     for _ in 0..2 {
         let held = model.arena.held_bytes();
-        assert_eq!(model.arena.reclaim(OP, true), OP);
+        assert_eq!(model.arena.reclaim(OP, true)?, OP);
         assert_eq!(model.arena.held_bytes(), held - OP);
         assert!(model.arena.pages_by_op() && unmapped(&model));
     }
