@@ -1,0 +1,60 @@
+diff --git a/crates/dinkster-models/src/minimax_video_vae.rs b/crates/dinkster-models/src/minimax_video_vae.rs
+index b4d69a6..d3014a3 100644
+--- a/crates/dinkster-models/src/minimax_video_vae.rs
++++ b/crates/dinkster-models/src/minimax_video_vae.rs
+@@ -1250,6 +1250,17 @@ impl MiniMaxVideoVaeDecoder {
+         }
+
+         let stream = backend.compute_stream();
++        // Private single-device trial. Reject a different decoder rather than time a fallback.
++        let need = dinkster_kernels::ck_int8_sdpa_scratch_bytes(
++            max_tile_batch, arch.heads, max_s_tok, arch.heads, max_s_tok, VIT_HEAD_DIM,
++        );
++        if is_image_vae || !needs_q_scratch || max_tile_batch != 2
++            || !dinkster_kernels::active_kernel_vtable().supports_ck_int8_sdpa
++            || arch.dim != arch.heads * VIT_HEAD_DIM || need > off_qi8 - off_act
++        {
++            bail!("Expected a two-tile INT8 video decoder with CK scratch capacity");
++        }
++        unsafe { dinkster_kernels::dk_prewarm_ck_int8() };
+         ws.copy_from_host_async(
+             off_z_latent,
+             &pinned_upload.as_slice()[..upload_blob_bytes],
+@@ -1405,26 +1416,17 @@ impl MiniMaxVideoVaeDecoder {
+                         s_ptr,
+                     );
+
+-                    flash_attn_f16_checked(
+-                        q_ptr,
+-                        s_tok * vit_qkv_dim,
+-                        vit_qkv_dim,
+-                        k_ptr,
+-                        s_tok * vit_qkv_dim,
+-                        vit_qkv_dim,
+-                        v_ptr,
+-                        s_tok * vit_qkv_dim,
+-                        vit_qkv_dim,
+-                        attn_ptr,
+-                        b_tiles,
+-                        s_tok,
+-                        s_tok,
+-                        vit_heads,
+-                        vit_heads,
+-                        VIT_HEAD_DIM,
+-                        false,
+-                        s_ptr,
+-                    )?;
++                    // QKV projection, attention and output projection reuse activation
++                    // scratch in order on the same stream. The QKV and output stay live.
++                    let stride = s_tok * vit_qkv_dim;
++                    dinkster_kernels::ck_int8_sdpa_strided(
++                        q_ptr, stride, vit_qkv_dim, VIT_HEAD_DIM,
++                        k_ptr, stride, vit_qkv_dim, VIT_HEAD_DIM,
++                        v_ptr, stride, vit_qkv_dim, VIT_HEAD_DIM,
++                        attn_ptr, s_tok * vit_dim, vit_dim, VIT_HEAD_DIM,
++                        ws.ptr_offset(off_act).cast(), b_tiles, s_tok, s_tok,
++                        vit_heads, vit_heads, VIT_HEAD_DIM, 1, s_ptr,
++                    );
+
+                     exec_linear(
+                         be,
