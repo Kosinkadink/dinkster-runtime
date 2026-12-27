@@ -4884,6 +4884,129 @@ mod tests {
         Ok(())
     }
 
+    /// Diagnostic, not for landing: how many outputs of an FP8 layer differ when its rows are
+    /// computed in shares instead of together, by the path the layer takes. Run with
+    /// `cargo test -p dinkster-nn --no-default-features --features cuda --lib probe_fp8_rows_by_share -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "diagnostic"]
+    fn probe_fp8_rows_by_share() -> Result<()> {
+        let _device = dinkster_hal::device_test_guard();
+        if CudaBackend::device_count() == 0 {
+            return Ok(());
+        }
+        let be = CudaBackend::new(8 << 30)?;
+        if be.kind() != dinkster_hal::BackendKind::Cuda {
+            return Ok(());
+        }
+        let stream = be.compute_stream();
+        let mut state = 0x2374_u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        // Flux.1 at 4096 image tokens and 512 text tokens: the layers of a double block by
+        // stream, of a single block over both, and the last layer.
+        for (k, n, m_all) in [
+            (3072usize, 3072usize, 4096usize),
+            (3072, 9216, 4096),
+            (3072, 12288, 4096),
+            (12288, 3072, 4096),
+            (3072, 64, 4096),
+            (3072, 3072, 512),
+            (3072, 9216, 512),
+            (3072, 12288, 512),
+            (12288, 3072, 512),
+            (3072, 21504, 4608),
+            (15360, 3072, 4608),
+            (3072, 64, 1024),
+        ] {
+            let weights: Vec<u8> = (0..k * n)
+                .map(|_| {
+                    let r = next();
+                    (((r >> 7) & 1) << 7 | ((r >> 3) % 7) << 3 | (r & 7)) as u8
+                })
+                .collect();
+            let x_all: Vec<bf16> =
+                (0..m_all * k).map(|_| bf16::from_f32(next() as f32 / (1u32 << 24) as f32 * 4.0 - 2.0)).collect();
+            let row_scales: Vec<f32> = (0..n).map(|i| 0.01 + (i % 7) as f32 * 0.001).collect();
+            let scale = k * n;
+            let in_scale = scale + n * 4 + 256;
+            let x = in_scale + 256;
+            let out = x + m_all * k * 2;
+            let qact = out + m_all * n * 2;
+            let rsc = qact + m_all * k + 4096;
+            let scratch = rsc + m_all * 4 + 4096;
+            let act = scratch + (m_all * n * 4).max(64 << 20);
+            let ws = dinkster_hal::ManagedWorkspace::with_bytes(&be, act + m_all * (k + n) * 4 + (16 << 20))?;
+            ws.upload_slice(0, &weights, stream)?;
+            ws.upload_slice(in_scale, &[0.02f32], stream)?;
+            for (label, scalar, full, stored) in [
+                ("fp8 mm, per-call scale", true, false, false),
+                ("fp8 mm, stored input scale", true, false, true),
+                ("full precision flag", true, true, false),
+                ("per-row weight scale", false, false, false),
+            ] {
+                if scalar {
+                    ws.upload_slice(scale, &[0.01f32], stream)?;
+                } else {
+                    ws.upload_slice(scale, &row_scales, stream)?;
+                }
+                let spec = LinearSpec {
+                    in_features: k,
+                    out_features: n,
+                    encoding: LinearEncoding::Fp8E4M3 {
+                        w_off: 0,
+                        w_scale_f32_off: scale,
+                        w_scale_is_scalar: scalar,
+                        input_scale_f32_off: stored.then_some(in_scale),
+                        bias_f32_off: None,
+                        bias_out_off: None,
+                        full_precision_mm: full,
+                        svd: None,
+                    },
+                };
+                let run = |rows: std::ops::Range<usize>| -> Result<Vec<bf16>> {
+                    let m = rows.len();
+                    ws.upload_slice(x, &x_all[rows.start * k..rows.end * k], stream)?;
+                    unsafe {
+                        exec_linear(
+                            &be, &spec, ws.ptr_offset(0), ws.ptr_offset(x), m, DType::BF16, InputAct::None,
+                            std::ptr::null(), 0.0, EpilogueMode::None, std::ptr::null_mut(), std::ptr::null(),
+                            std::ptr::null(), ws.ptr_offset(out),
+                            &LinearScratch {
+                                q_act_i8: ws.ptr_offset(qact).cast(),
+                                row_scales: ws.ptr_offset(rsc).cast(),
+                                c_i32: ws.ptr_offset(scratch).cast(),
+                                act_buf: ws.ptr_offset(act),
+                            },
+                        )?;
+                    }
+                    be.sync_compute()?;
+                    ws.download_vec::<bf16>(out, m * n)
+                };
+                let whole = run(0..m_all)?;
+                for parts in [2usize, 3] {
+                    let share = m_all / parts;
+                    let mut differing = 0usize;
+                    for part in 0..parts {
+                        let rows = part * share..(part + 1) * share;
+                        let got = run(rows.clone())?;
+                        differing += got
+                            .iter()
+                            .zip(&whole[rows.start * n..rows.end * n])
+                            .filter(|(a, b)| a.to_bits() != b.to_bits())
+                            .count();
+                    }
+                    eprintln!(
+                        "PROBE k={k} n={n} m={m_all} {label}: {parts} shares differ in {differing} of {} values",
+                        parts * share * n
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A dense BF16 layer rounds once, after its whole dot product. Every input row holds
     /// 4096 and 1 in its first half and 1, -4096 and 1 in its second, and the weights are
     /// ones, so every product is 3; a half's sum rounded to BF16 on its own loses its ones,
