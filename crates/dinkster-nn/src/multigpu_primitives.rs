@@ -1797,28 +1797,34 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                     dinkster_hal::memset_async(ring_final_dst.byte_add(at), 0, dq_local * 2, stream)?;
                 }
             }
-            ExchangeAttention::Exact | ExchangeAttention::Unsettled => flash_attn_bf16_strided_out_checked(
-                q_ring_ptr,
-                q_ring_stride_b,
-                q_ring_stride_s,
-                keys,
-                s_ring * dkv_local,
-                dkv_local,
-                values,
-                s_ring * dkv_local,
-                dkv_local,
-                ring_final_dst,
-                ring_final_stride_b,
-                ring_final_stride_s,
-                b,
-                s_ring,
-                skv_valid,
-                hq_local,
-                hkv_local,
-                head_dim,
-                is_causal,
-                stream,
-            )?,
+            ExchangeAttention::Exact | ExchangeAttention::Unsettled => {
+                // The rank runs some of the heads of the attention one device would run.
+                let mut whole = dinkster_kernels::current_attention_step_context();
+                whole.unsplit = Some((hq, uc.s_global));
+                let _whole = whole.install();
+                flash_attn_bf16_strided_out_checked(
+                    q_ring_ptr,
+                    q_ring_stride_b,
+                    q_ring_stride_s,
+                    keys,
+                    s_ring * dkv_local,
+                    dkv_local,
+                    values,
+                    s_ring * dkv_local,
+                    dkv_local,
+                    ring_final_dst,
+                    ring_final_stride_b,
+                    ring_final_stride_s,
+                    b,
+                    s_ring,
+                    skv_valid,
+                    hq_local,
+                    hkv_local,
+                    head_dim,
+                    is_causal,
+                    stream,
+                )?
+            }
         }
     } else {
         let (dma_ready_ev, dma_done_ev) = uc.ring_events.as_ref().unwrap();

@@ -316,7 +316,21 @@ inline void launch_short_seq_bf16_by_s(
 } // namespace
 #endif
 
+namespace {
+// What `dk_fa2_tiles_as` named for this thread; 0 when it named nothing.
+thread_local int tl_tiles_heads = 0;
+thread_local int tl_tiles_rows = 0;
+} // namespace
+
 extern "C" {
+
+// Until called with zeros, attention this thread launches through `dk_fa2_fwd` chooses
+// its tiles as a call of `heads` heads and `rows` query rows would. A rank of a sequence
+// split names the call one device would make for what the rank computes a share of.
+void dk_fa2_tiles_as(int heads, int rows) {
+    tl_tiles_heads = heads;
+    tl_tiles_rows = rows;
+}
 
 bool dk_has_cute_fa2() {
 #ifdef COMFY_HAVE_CUTLASS
@@ -444,6 +458,8 @@ bool dk_fa2_fwd_lse(
     params.seqlen_k_rounded = round_up_mult(skv, 128);
     params.d = head_dim;
     params.d_rounded = d_rounded;
+    params.tiles_h = tl_tiles_heads;
+    params.tiles_seqlen_q = tl_tiles_rows;
 
     const float scale = 1.0f / std::sqrt(float(head_dim));
     params.scale_softmax = scale;

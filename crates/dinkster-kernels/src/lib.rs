@@ -2135,6 +2135,12 @@ pub struct AttentionStepContext {
     /// Where sequence exchanges note what they ran for a method named without a
     /// schedule: the method, or exact attention in its place.
     pub exchanged: Option<std::sync::Arc<ExchangeRecord>>,
+    /// The heads and query rows of the attention one device would run, set by a rank
+    /// of a sequence split around attention that computes a share of it: some of its
+    /// heads, or some of its rows. Exact attention chooses its tiles by the size of a
+    /// call, and the tilings round differently, so a rank chooses by this size and its
+    /// share has the bytes it has on one device.
+    pub unsplit: Option<(usize, usize)>,
     pub site: AttentionSite,
     pub active: bool,
     pub policy: AttentionPrecisionPolicy,
@@ -2149,6 +2155,7 @@ impl Default for AttentionStepContext {
             schedule: None,
             exchange: None,
             exchanged: None,
+            unsplit: None,
             site: AttentionSite::SelfAttention,
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
@@ -2171,6 +2178,7 @@ impl AttentionStepContext {
             schedule: None,
             exchange: None,
             exchanged: None,
+            unsplit: None,
             site: AttentionSite::SelfAttention,
             active: true,
             policy: options.policy,
@@ -2258,6 +2266,7 @@ std::thread_local! {
             schedule: None,
             exchange: None,
             exchanged: None,
+            unsplit: None,
             site: AttentionSite::SelfAttention,
             active: false,
             policy: AttentionPrecisionPolicy::AutoExact,
@@ -3300,6 +3309,24 @@ unsafe fn try_run_sol_or_spark_chunked(
     true
 }
 
+/// While it lives, exact attention of this thread chooses its tiles by the heads and
+/// rows of the unsplit call. `None` on a backend whose attention has one tiling.
+struct TilesAsUnsplit(unsafe extern "C" fn(i32, i32));
+
+impl TilesAsUnsplit {
+    fn name(heads: usize, rows: usize) -> Option<Self> {
+        let name = active_kernel_vtable().dk_fa2_tiles_as?;
+        unsafe { name(heads as i32, rows as i32) };
+        Some(Self(name))
+    }
+}
+
+impl Drop for TilesAsUnsplit {
+    fn drop(&mut self) {
+        unsafe { (self.0)(0, 0) };
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn flash_attn_strided_out_dispatch(
     q: *const c_void,
@@ -3326,6 +3353,7 @@ unsafe fn flash_attn_strided_out_dispatch(
 ) -> Result<()> {
     use AttentionPrecisionPolicy as Method;
     let ctx = current_attention_step_context();
+    let _tiles = ctx.unsplit.and_then(|(heads, rows)| TilesAsUnsplit::name(heads, rows));
     let scheduled = ctx
         .schedule
         .as_ref()

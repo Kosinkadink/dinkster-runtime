@@ -144,6 +144,11 @@ struct Flash_fwd_params : public Qkv_params {
 
     bool unpadded_lse;  // For varlen paths: LSE is in [nheads, total_seqlen_q] format instead of [b, nheads, seqlen_q].
     bool seqlenq_ngroups_swapped;  // q has been transposed from (b, 1, (nheads_kv ngroups), d) to (b, ngroups, nheads_kv, d).
+
+    // The heads and query rows the choice of tiles is made from when they are not the
+    // call's own: those of the larger call this one computes a share of. 0 for the call's own.
+    int tiles_h;
+    int tiles_seqlen_q;
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

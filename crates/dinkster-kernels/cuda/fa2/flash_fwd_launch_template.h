@@ -272,9 +272,15 @@ void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
             // and 128 x 32 (48 KB smem) is the fastest for non-causal since we get 2 CTAs per SM.
             if (is_sm8x) {
                 if constexpr(!Is_causal) {
+                    // The two tilings add a row's keys up in blocks of another size and so
+                    // round differently. A call that computes a share of a larger one, some
+                    // of its heads or some of its rows, chooses as the larger one would, so
+                    // that the share has the bytes it has there.
                     const int num_sms = get_num_sm(get_current_device());
-                    const int m_blocks_128 = (params.seqlen_q + 127) / 128;
-                    const int ctas_128 = params.b * params.h * m_blocks_128;
+                    const int heads = params.tiles_h > 0 ? params.tiles_h : params.h;
+                    const int rows = params.tiles_seqlen_q > 0 ? params.tiles_seqlen_q : params.seqlen_q;
+                    const int m_blocks_128 = (rows + 127) / 128;
+                    const int ctas_128 = params.b * heads * m_blocks_128;
                     if (ctas_128 < 2 * num_sms) {
                         run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, false, T>, Is_dropout, Is_causal>(params, stream);
                     } else {
