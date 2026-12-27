@@ -261,7 +261,6 @@ impl UnifiedWanModel {
         }
         let x_f32 = joined.as_deref().unwrap_or(x_f32);
         let blocks = ranks[0].engine.num_layers();
-        let lanes = ranks.iter_mut().map(|rank| &mut **rank);
         let run_rank = |rank: dinkster_nn::SequenceRank<'_>, model: &mut UnifiedWanModel| {
             let x_dev = model.host_io.input(&model.backend, x_f32)?;
             let (text, key, _, clip, _) = model.cond_cache.ensure_cond(&model.backend, cond)?;
@@ -282,8 +281,24 @@ impl UnifiedWanModel {
                 )
             }
         };
-        let results =
-            dinkster_nn::run_sequence_ranks(clique, config, tokens, blocks, lanes, run_rank)?;
+        // Every block also attends from a rank's tokens over the text, and over the
+        // image where the model reads one.
+        let engine = &ranks[0].engine;
+        let image = (engine.is_i2v() && cond.s_clip > 0)
+            .then_some((dinkster_kernels::AttentionSite::ImageCross, cond.s_clip));
+        let local: Vec<_> = std::iter::once((dinkster_kernels::AttentionSite::TextCross, cond.s_txt))
+            .chain(image)
+            .collect();
+        let attention = dinkster_nn::SequenceAttention {
+            heads: engine.num_heads(),
+            key_heads: engine.num_heads(),
+            head_dim: engine.head_dim(),
+            local: &local,
+        };
+        let lanes = ranks.iter_mut().map(|rank| &mut **rank);
+        let results = dinkster_nn::run_sequence_ranks(
+            clique, config, tokens, blocks, attention, lanes, run_rank,
+        )?;
         let rows = dinkster_nn::settle_rank_pass(clique, results, || ())?.concat();
         let first = &mut *ranks[0];
         first.backend.bind_thread();

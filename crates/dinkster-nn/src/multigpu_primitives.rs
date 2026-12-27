@@ -39,8 +39,9 @@ use dinkster_kernels::{
     dk_p2p_pack_bf16_to_fp8_checked, dk_p2p_unpack_fp8_to_bf16_checked,
     dk_ulysses_scatter_heads_to_seq_p2p_bf16, dk_ulysses_scatter_heads_to_seq_p2p_fp8_checked,
     dk_ulysses_scatter_seq_to_heads_p2p_bf16, dk_ulysses_scatter_seq_to_heads_p2p_fp8_checked,
-    flash_attn_bf16_lse_strided_out_checked, flash_attn_bf16_strided_out_checked,
-    p2p_fp8_packed_bytes,
+    exchange_attention, exchange_ck_int8_attn_bf16, flash_attn_bf16_lse_strided_out_checked,
+    flash_attn_bf16_strided_out_checked, p2p_fp8_packed_bytes, AttentionSite, ExchangeAttention,
+    PassAttention,
 };
 use dinkster_safetensors::SafetensorsFile;
 use std::ffi::c_void;
@@ -1128,6 +1129,11 @@ pub struct Usp2dConfig {
     pub ulysses_degree: usize,
     pub ring_degree: usize,
     pub p2p_fp8: bool,
+    /// Ring among ranks without a direct link: each rank keeps the keys and values it
+    /// attends over on its own device and passes them on through host memory, with one
+    /// copy out and one in at each ring step. Much slower than a direct link, so it runs
+    /// only where it is asked for (`through_host_memory`).
+    pub through_host: bool,
 }
 
 impl Usp2dConfig {
@@ -1142,7 +1148,43 @@ impl Usp2dConfig {
             ulysses_degree,
             ring_degree,
             p2p_fp8,
+            through_host: false,
         })
+    }
+
+    /// Ring that passes keys and values from one rank to the next through host memory,
+    /// for ranks without a direct link. Only Ring alone can: all it needs of a link is
+    /// that one rank's keys and values reach the next. A head split writes from a kernel
+    /// into every peer's memory.
+    pub fn through_host_memory(mut self) -> Result<Self> {
+        if self.ring_degree < 2 || self.ulysses_degree != 1 {
+            bail!("Only Ring alone passes keys and values through host memory");
+        }
+        self.through_host = true;
+        Ok(self)
+    }
+
+    /// Refuses ranks that cannot exchange through `clique` as this configuration says.
+    /// Ranks without a direct link run nothing but a Ring that was asked to go through
+    /// host memory: their shared buffers lie in host memory, which attention kernels
+    /// would read and write across the bus, row by row.
+    pub fn ensure_runs_in(&self, clique: &MultiGpuCommClique) -> Result<()> {
+        match (clique.has_direct_p2p(), self.through_host) {
+            (true, false) | (false, true) => Ok(()),
+            (true, true) => bail!(
+                "Ring was asked to pass keys and values through host memory, but its GPUs \
+                 exchange over direct links"
+            ),
+            (false, false) if self.ulysses_degree > 1 => bail!(
+                "The GPUs of this sequence split have no direct link to each other, and a \
+                 head split needs one"
+            ),
+            (false, false) => bail!(
+                "The GPUs of this sequence split have no direct link to each other. Ring \
+                 runs without one only when it is asked to pass keys and values through \
+                 host memory, which is much slower"
+            ),
+        }
     }
 
     #[inline]
@@ -1250,6 +1292,10 @@ pub struct Usp2dScratchLayout {
     pub off_acc_o_f32: usize,
     pub off_acc_lse_f32: usize,
     pub off_u_attn_bf16: usize,
+    /// Where a rank of `Usp2dConfig::through_host` keeps the keys and values it attends
+    /// over: four slots of `kv_slot_bytes`.
+    pub off_kv_local: usize,
+    pub kv_slot_bytes: usize,
     pub total_bytes: usize,
 }
 
@@ -1276,6 +1322,8 @@ impl Usp2dScratchLayout {
                 off_acc_o_f32: 0,
                 off_acc_lse_f32: 0,
                 off_u_attn_bf16: off_step_o_bf16,
+                off_kv_local: 0,
+                kv_slot_bytes: 0,
                 total_bytes: align256(elems * 2),
             };
         }
@@ -1283,13 +1331,18 @@ impl Usp2dScratchLayout {
         let off_acc_o_f32 = align256(off_step_lse_f32 + vecs * 4);
         let off_acc_lse_f32 = align256(off_acc_o_f32 + elems * 4);
         let off_u_attn_bf16 = align256(off_acc_lse_f32 + vecs * 4);
-        let total_bytes = align256(off_u_attn_bf16 + elems * 2) - align256(base_offset);
+        let off_kv_local = align256(off_u_attn_bf16 + elems * 2);
+        // Key heads never outnumber query heads.
+        let kv_slot_bytes = if cfg.through_host { align256(elems * 2) } else { 0 };
+        let total_bytes = off_kv_local + 4 * kv_slot_bytes - align256(base_offset);
         Self {
             off_step_o_bf16,
             off_step_lse_f32,
             off_acc_o_f32,
             off_acc_lse_f32,
             off_u_attn_bf16,
+            off_kv_local,
+            kv_slot_bytes,
             total_bytes,
         }
     }
@@ -1311,6 +1364,10 @@ pub struct Usp2dAttentionContext<'a> {
     pub acc_o_f32: *mut f32,
     pub acc_lse_f32: *mut f32,
     pub u_attn_bf16: *mut c_void,
+    /// The first of the four slots of `Usp2dScratchLayout::off_kv_local`.
+    kv_local: Option<(*mut u8, usize)>,
+    /// Whether the rank waits on the host for each meeting. See `met`.
+    waits_for_meetings: bool,
     ring_events: Option<(GpuEvent, GpuEvent)>,
     /// The tokens at the start of each rank's share that are of the first of two
     /// streams, when keys are handed over in the order of the streams.
@@ -1335,6 +1392,15 @@ impl<'a> Usp2dAttentionContext<'a> {
             );
         }
         let slot_cap_bytes = (clique.large_cap_bytes() / cfg.peer_slots()) & !255;
+        cfg.ensure_runs_in(clique)?;
+        if cfg.through_host && layout.kv_slot_bytes == 0 {
+            bail!("Ring through host memory was given scratch planned without its key and value slots");
+        }
+        // Ring queues work behind events, and ranks whose work the driver runs through
+        // the same queues must not queue past a meeting. See `met`.
+        let devices: Vec<usize> = clique.backends().iter().map(|backend| backend.device_ordinal()).collect();
+        let share_a_device = (1..devices.len()).any(|rank| devices[..rank].contains(&devices[rank]));
+        let waits_for_meetings = cfg.ring_degree > 1 && (cfg.through_host || share_a_device);
         let ring_events = if cfg.ring_degree > 1 {
             Some((
                 GpuEvent::new_on(lane_backend)?,
@@ -1356,6 +1422,10 @@ impl<'a> Usp2dAttentionContext<'a> {
                 acc_o_f32: ws_base.add(layout.off_acc_o_f32) as *mut f32,
                 acc_lse_f32: ws_base.add(layout.off_acc_lse_f32) as *mut f32,
                 u_attn_bf16: ws_base.add(layout.off_u_attn_bf16) as *mut c_void,
+                kv_local: cfg
+                    .through_host
+                    .then(|| (ws_base.add(layout.off_kv_local), layout.kv_slot_bytes)),
+                waits_for_meetings,
                 ring_events,
                 prefixes: None,
             })
@@ -1400,6 +1470,41 @@ impl<'a> Usp2dAttentionContext<'a> {
             (self.clique.large_rank_ptr(peer_rank) as *mut u8).add(region_idx * self.slot_cap_bytes)
                 as *mut c_void
         }
+    }
+
+    /// Where this rank reads the keys or values of slot region `region_idx` (1 to 4)
+    /// from: its region of the group's buffers, or its own device memory when the ranks
+    /// pass them through host memory, where that region is only where they arrive.
+    #[inline]
+    fn kv(&self, region_idx: usize) -> *mut c_void {
+        match self.kv_local {
+            Some((slots, bytes)) => unsafe { slots.add((region_idx - 1) * bytes).cast() },
+            None => self.peer_region(self.rank, region_idx),
+        }
+    }
+
+    /// Called once this rank has queued a meeting. A rank of a Ring that passes keys and
+    /// values through host memory, or that shares its device with another rank, waits
+    /// here, on the host, until the meeting has happened, so that nothing it queues
+    /// afterwards waits for a peer.
+    ///
+    /// The driver runs work that waits for another stream's event through a few queues
+    /// that every stream of a device shares: four for copies to host memory, four for
+    /// copies from it, eight for kernels and copies within the device. Work that waits
+    /// in a queue holds back all work behind it, whichever stream that is from
+    /// (`benches/streams_behind_event.cu`). Each step of a Ring queues its transfer of
+    /// keys and values behind an event. A rank that queued its whole pass ahead would
+    /// leave a later step's transfer waiting for a meeting. A peer whose transfer for
+    /// the current step came behind that one could not finish the step, the meeting
+    /// would never happen, and no rank would move.
+    ///
+    /// Ranks on devices of their own that exchange over direct links queue ahead.
+    /// Whether devices share these queues is not measured.
+    fn met(&self) -> Result<()> {
+        if self.waits_for_meetings {
+            self.lane_backend.sync_compute()?;
+        }
+        Ok(())
     }
 }
 
@@ -1479,7 +1584,19 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
         );
     }
 
+    // What the pass was settled to run in this block's exchange.
+    let kernel = exchange_attention()?;
+    if is_causal && kernel == ExchangeAttention::CkInt8 {
+        bail!("A sequence-split pass was settled to run {kernel:?} in a causal exchange");
+    }
+    // Exact attention the pass settled on holds for a whole-head call as well, which
+    // otherwise follows the method the sample names.
+    let _exact = (kernel == ExchangeAttention::Exact)
+        .then(|| crate::current_attention_step_context().exact().install());
+
     let ring_idx = uc.rank / u_deg;
+    // The rows of this rank's queries that are not padding, which ends the sequence.
+    let q_valid = uc.s_global.saturating_sub(ring_idx * s_ring).min(s_ring);
     let u_idx = uc.rank % u_deg;
     let stream = uc.lane_backend.compute_stream();
     let dma_stream = uc.lane_backend.dma_stream();
@@ -1584,6 +1701,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             world_size as i32,
             stream,
         );
+        uc.met()?;
         if uc.cfg.p2p_fp8 {
             dk_p2p_unpack_fp8_to_bf16_checked(
                 uc.peer_region(uc.rank, 7),
@@ -1598,6 +1716,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             );
             // Ring receives reuse region 7 after all ranks unpack their values.
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            uc.met()?;
         }
         (
             uc.peer_region(uc.rank, 0) as *const c_void,
@@ -1611,7 +1730,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             k,
             k_stride_b as i64,
             k_stride_s as i64,
-            uc.peer_region(uc.rank, 1),
+            uc.kv(1),
             (s_ring * dkv_local) as i64,
             dkv_local as i64,
             b as i32,
@@ -1623,7 +1742,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             v,
             v_stride_b as i64,
             v_stride_s as i64,
-            uc.peer_region(uc.rank, 2),
+            uc.kv(2),
             (s_ring * dkv_local) as i64,
             dkv_local as i32 as i64,
             b as i32,
@@ -1632,6 +1751,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             stream,
         );
         dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+        uc.met()?;
         (q, q_stride_b, q_stride_s)
     };
 
@@ -1645,28 +1765,62 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
 
     if r_deg == 1 {
         let skv_valid = uc.s_global.min(s_ring).max(1);
-        flash_attn_bf16_strided_out_checked(
-            q_ring_ptr,
-            q_ring_stride_b,
-            q_ring_stride_s,
-            uc.peer_region(uc.rank, 1) as *const c_void,
-            s_ring * dkv_local,
-            dkv_local,
-            uc.peer_region(uc.rank, 2) as *const c_void,
-            s_ring * dkv_local,
-            dkv_local,
-            ring_final_dst,
-            ring_final_stride_b,
-            ring_final_stride_s,
-            b,
-            s_ring,
-            skv_valid,
-            hq_local,
-            hkv_local,
-            head_dim,
-            is_causal,
-            stream,
-        )?;
+        let (keys, values) = (uc.peer_region(uc.rank, 1), uc.peer_region(uc.rank, 2));
+        match kernel {
+            ExchangeAttention::CkInt8 => {
+                exchange_ck_int8_attn_bf16(
+                    q_ring_ptr,
+                    q_ring_stride_b,
+                    q_ring_stride_s,
+                    keys,
+                    s_ring * dkv_local,
+                    dkv_local,
+                    values,
+                    s_ring * dkv_local,
+                    dkv_local,
+                    ring_final_dst,
+                    ring_final_stride_b,
+                    ring_final_stride_s,
+                    std::ptr::null_mut(),
+                    b,
+                    q_valid,
+                    q_valid,
+                    skv_valid,
+                    hq_local,
+                    hkv_local,
+                    head_dim,
+                    stream,
+                )?;
+                // Padding was left out of the attention; its rows of the output go on
+                // through the model and must hold numbers.
+                for (bi, row) in (0..b).flat_map(|bi| (q_valid..s_ring).map(move |row| (bi, row))) {
+                    let at = (bi * ring_final_stride_b + row * ring_final_stride_s) * 2;
+                    dinkster_hal::memset_async(ring_final_dst.byte_add(at), 0, dq_local * 2, stream)?;
+                }
+            }
+            ExchangeAttention::Exact | ExchangeAttention::Unsettled => flash_attn_bf16_strided_out_checked(
+                q_ring_ptr,
+                q_ring_stride_b,
+                q_ring_stride_s,
+                keys,
+                s_ring * dkv_local,
+                dkv_local,
+                values,
+                s_ring * dkv_local,
+                dkv_local,
+                ring_final_dst,
+                ring_final_stride_b,
+                ring_final_stride_s,
+                b,
+                s_ring,
+                skv_valid,
+                hq_local,
+                hkv_local,
+                head_dim,
+                is_causal,
+                stream,
+            )?,
+        }
     } else {
         let (dma_ready_ev, dma_done_ev) = uc.ring_events.as_ref().unwrap();
         // Count which ring steps carry valid (non-padded) KV tokens for this rank so the final
@@ -1704,7 +1858,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         uc.clique,
                         uc.peer_region(next_ring_peer, nxt_k_reg),
                         dst_peer_be,
-                        uc.peer_region(uc.rank, cur_k_reg),
+                        uc.kv(cur_k_reg),
                         uc.lane_backend,
                         kv_bf16_bytes,
                         dma_stream,
@@ -1714,7 +1868,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         uc.clique,
                         uc.peer_region(next_ring_peer, nxt_v_reg),
                         dst_peer_be,
-                        uc.peer_region(uc.rank, cur_v_reg),
+                        uc.kv(cur_v_reg),
                         uc.lane_backend,
                         kv_bf16_bytes,
                         dma_stream,
@@ -1740,7 +1894,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         (uc.peer_region(next_ring_peer, 7) as *mut u8).add(half_aux) as *mut c_void;
 
                     dk_p2p_pack_bf16_to_fp8_checked(
-                        uc.peer_region(uc.rank, cur_k_reg),
+                        uc.kv(cur_k_reg),
                         s_ring * dkv_local,
                         dkv_local,
                         send_k_fp8,
@@ -1751,7 +1905,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         stream,
                     );
                     dk_p2p_pack_bf16_to_fp8_checked(
-                        uc.peer_region(uc.rank, cur_v_reg),
+                        uc.kv(cur_v_reg),
                         s_ring * dkv_local,
                         dkv_local,
                         send_v_fp8,
@@ -1791,29 +1945,55 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             let src_r = (ring_idx + r_deg - step) % r_deg;
             let skv_valid = uc.s_global.saturating_sub(src_r * s_ring).min(s_ring);
             if skv_valid > 0 {
-                flash_attn_bf16_lse_strided_out_checked(
-                    q_ring_ptr,
-                    q_ring_stride_b,
-                    q_ring_stride_s,
-                    uc.peer_region(uc.rank, cur_k_reg) as *const c_void,
-                    s_ring * dkv_local,
-                    dkv_local,
-                    uc.peer_region(uc.rank, cur_v_reg) as *const c_void,
-                    s_ring * dkv_local,
-                    dkv_local,
-                    uc.step_o_bf16,
-                    s_ring * dq_local,
-                    dq_local,
-                    uc.step_lse_f32,
-                    b,
-                    s_ring,
-                    skv_valid,
-                    hq_local,
-                    hkv_local,
-                    head_dim,
-                    false,
-                    stream,
-                )?;
+                let (keys, values) = (uc.kv(cur_k_reg), uc.kv(cur_v_reg));
+                match kernel {
+                    ExchangeAttention::CkInt8 => exchange_ck_int8_attn_bf16(
+                        q_ring_ptr,
+                        q_ring_stride_b,
+                        q_ring_stride_s,
+                        keys,
+                        s_ring * dkv_local,
+                        dkv_local,
+                        values,
+                        s_ring * dkv_local,
+                        dkv_local,
+                        uc.step_o_bf16,
+                        s_ring * dq_local,
+                        dq_local,
+                        uc.step_lse_f32,
+                        b,
+                        q_valid,
+                        s_ring,
+                        skv_valid,
+                        hq_local,
+                        hkv_local,
+                        head_dim,
+                        stream,
+                    )?,
+                    ExchangeAttention::Exact | ExchangeAttention::Unsettled => flash_attn_bf16_lse_strided_out_checked(
+                        q_ring_ptr,
+                        q_ring_stride_b,
+                        q_ring_stride_s,
+                        keys,
+                        s_ring * dkv_local,
+                        dkv_local,
+                        values,
+                        s_ring * dkv_local,
+                        dkv_local,
+                        uc.step_o_bf16,
+                        s_ring * dq_local,
+                        dq_local,
+                        uc.step_lse_f32,
+                        b,
+                        s_ring,
+                        skv_valid,
+                        hq_local,
+                        hkv_local,
+                        head_dim,
+                        false,
+                        stream,
+                    )?,
+                }
                 let finalize_ptr = if step == last_valid_step {
                     ring_final_dst
                 } else {
@@ -1849,6 +2029,23 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                     world_size as i32,
                     stream,
                 );
+                uc.met()?;
+                if uc.kv_local.is_some() && !uc.cfg.p2p_fp8 {
+                    // What the rank before sent has arrived in host memory: bring it
+                    // onto this device before the next step attends over it.
+                    for region in [nxt_k_reg, nxt_v_reg] {
+                        p2p_copy_stream_to_peer(
+                            uc.clique,
+                            uc.kv(region),
+                            uc.lane_backend,
+                            uc.peer_region(uc.rank, region),
+                            uc.lane_backend,
+                            kv_bf16_bytes,
+                            stream,
+                            None,
+                        )?;
+                    }
+                }
                 if uc.cfg.p2p_fp8 {
                     let half_aux = (uc.slot_cap_bytes / 2) & !255;
                     let my_recv_k = uc.peer_region(uc.rank, 7);
@@ -1856,7 +2053,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                         (uc.peer_region(uc.rank, 7) as *mut u8).add(half_aux) as *mut c_void;
                     dk_p2p_unpack_fp8_to_bf16_checked(
                         my_recv_k,
-                        uc.peer_region(uc.rank, nxt_k_reg),
+                        uc.kv(nxt_k_reg),
                         s_ring * dkv_local,
                         dkv_local,
                         b,
@@ -1867,7 +2064,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                     );
                     dk_p2p_unpack_fp8_to_bf16_checked(
                         my_recv_v,
-                        uc.peer_region(uc.rank, nxt_v_reg),
+                        uc.kv(nxt_v_reg),
                         s_ring * dkv_local,
                         dkv_local,
                         b,
@@ -1885,6 +2082,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                             world_size as i32,
                             stream,
                         );
+                        uc.met()?;
                     }
                 }
             }
@@ -1914,6 +2112,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                 stream,
             );
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            uc.met()?;
             let my_out = uc.peer_region(uc.rank, out_slot);
             if out != my_out {
                 dk_copy_2d_strided_bf16(
@@ -1942,6 +2141,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
                 stream,
             );
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            uc.met()?;
             dk_p2p_unpack_fp8_to_bf16_checked(
                 uc.peer_region(uc.rank, 5),
                 out,
@@ -1955,6 +2155,7 @@ pub unsafe fn exec_usp2d_attention_bf16_strided_out(
             );
             // Finish reading the output before peers reuse the workspace.
             dk_mgpu_system_barrier(bar_seq, bar_ready, uc.rank as i32, world_size as i32, stream);
+            uc.met()?;
         }
     }
     Ok(())
@@ -2102,16 +2303,65 @@ impl<'a> SequenceRank<'a> {
     }
 }
 
+/// The attention every block of a sequence-split pass runs: the exchange over the whole
+/// sequence, and the calls each rank makes by itself with its tokens as queries.
+#[derive(Clone, Copy, Debug)]
+pub struct SequenceAttention<'a> {
+    pub heads: usize,
+    pub key_heads: usize,
+    pub head_dim: usize,
+    /// The site and the number of keys of each call a rank makes by itself, as Wan's
+    /// over its text and image.
+    pub local: &'a [(AttentionSite, usize)],
+}
+
+impl SequenceAttention<'_> {
+    /// The calls of one block on every rank of `clique`, for
+    /// `AttentionStepContext::for_exchange`.
+    fn calls(&self, clique: &MultiGpuCommClique, config: Usp2dConfig, tokens: usize) -> Vec<PassAttention> {
+        let (_, local, ring) = config.partition_seq(tokens);
+        let heads_of = |all: usize| all / config.ulysses_degree;
+        (0..clique.world_size())
+            .flat_map(|rank| {
+                let scratch = clique.backend(rank).workspace_ptr_and_cap().1;
+                let call = PassAttention {
+                    site: AttentionSite::Exchange,
+                    rank,
+                    partial: config.ring_degree > 1,
+                    queries: ring,
+                    keys: ring,
+                    heads: heads_of(self.heads),
+                    key_heads: heads_of(self.key_heads),
+                    head_dim: self.head_dim,
+                    scratch,
+                };
+                let alone = self.local.iter().map(move |&(site, keys)| PassAttention {
+                    site,
+                    partial: false,
+                    queries: local,
+                    keys,
+                    heads: self.heads,
+                    key_heads: self.key_heads,
+                    ..call
+                });
+                std::iter::once(call).chain(alone)
+            })
+            .collect()
+    }
+}
+
 /// Runs one sequence-split pass over `tokens` tokens and the model's `blocks` blocks:
 /// `run` once for each rank of `clique`, with that rank's lane, on a thread bound to the
 /// rank's device that carries the caller's cancellation probe and attention step. `run`
 /// ends with `SequenceRank::finish`.
 ///
 /// The exchange runs attention kernels of its own on shares of the heads and tokens, so
-/// the attention method a schedule asks for cannot run in it. Before any rank starts,
-/// `AttentionStepContext::for_exchange` settles the schedule for every block of the
-/// pass: a preferred method is reported as replaced, a required one fails here, and the
-/// ranks run exact attention in the exchange. Attention a rank runs outside it, as Wan's
+/// of the methods a schedule can ask for it runs only those it has a kernel for. Before
+/// any rank starts, `AttentionStepContext::for_exchange` settles the schedule for every
+/// block of the pass from `attention`, the calls each block makes on each rank: what
+/// every rank runs inside the exchange and what the schedule reports for it, or the
+/// refusal of a required method that some rank could not run, in the exchange or in a
+/// call the rank makes by itself. Attention a rank runs outside the exchange, as Wan's
 /// over its text and image, keeps the schedule.
 ///
 /// Returns what each rank returned, in rank order, for `settle_rank_pass`.
@@ -2120,12 +2370,15 @@ pub fn run_sequence_ranks<L: Send, T: Send>(
     config: Usp2dConfig,
     tokens: usize,
     blocks: usize,
+    attention: SequenceAttention<'_>,
     lanes: impl IntoIterator<Item = L>,
     run: impl Fn(SequenceRank<'_>, L) -> Result<T> + Sync,
 ) -> Result<Vec<Result<T>>> {
+    config.ensure_runs_in(clique)?;
     let exchange = if config.ring_degree > 1 { "ring" } else { "ulysses" };
+    let calls = attention.calls(clique, config, tokens);
     let attention_step =
-        crate::current_attention_step_context().for_exchange(blocks, tokens, exchange)?;
+        crate::current_attention_step_context().for_exchange(blocks, tokens, exchange, &calls)?;
     let rendezvous = RankRendezvous::new(clique.world_size());
     Ok(std::thread::scope(|s| {
         let (rendezvous, run) = (&rendezvous, &run);

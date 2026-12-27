@@ -280,7 +280,8 @@ pub fn rank_device() -> Result<Arc<CudaBackend>> {
 }
 
 /// What the ranks on `backends` exchange the attention of `tokens` tokens and `heads`
-/// heads through.
+/// heads through: host memory where `config` asks for that, as ranks without a direct
+/// link do.
 pub fn clique(
     backends: Vec<Arc<CudaBackend>>,
     config: Usp2dConfig,
@@ -288,7 +289,10 @@ pub fn clique(
     heads: usize,
 ) -> Result<Arc<MultiGpuCommClique>> {
     let bytes = config.required_large_cap_bytes(1, tokens, heads, heads, 128);
-    MultiGpuCommClique::new(backends, 16384, bytes)
+    match config.through_host {
+        true => MultiGpuCommClique::through_host_memory(backends, 16384, bytes),
+        false => MultiGpuCommClique::new(backends, 16384, bytes),
+    }
 }
 
 /// Heads of a model whose text and image tokens `uneven_shares_match_one_rank` divides:
@@ -324,9 +328,7 @@ pub fn uneven_shares_match_one_rank(
         let latent = values(shape.c * shape.h * shape.w, 3);
         let whole = predict(None, &latent, shape, &cond)?;
         assert!(whole.iter().all(|value| value.is_finite()));
-        let mut run = |heads: usize, ring: usize, fp8: bool| {
-            predict(Some(Usp2dConfig::new(heads, ring, fp8)?), &latent, shape, &cond)
-        };
+        let mut at = |config: Usp2dConfig| predict(Some(config), &latent, shape, &cond);
         let case = |heads: usize, ring: usize| {
             format!("{text} text tokens and a latent of {height} by {width} on {heads} by {ring} ranks")
         };
@@ -337,18 +339,24 @@ pub fn uneven_shares_match_one_rank(
         // one recorded.
         for heads in [2, 3] {
             for pass in ["first", "second"] {
-                assert_eq!(run(heads, 1, false)?, whole, "{}, {pass} pass", case(heads, 1));
+                let split = at(Usp2dConfig::new(heads, 1, false)?)?;
+                assert_eq!(split, whole, "{}, {pass} pass", case(heads, 1));
             }
         }
         // Ring joins the parts of each sum in another order, and FP8 rounds what it
         // sends to three bits. One BF16 step at the largest value is 0.0044 of it: Ring
         // lands within 0.011 of one rank on an RTX 4070 Ti and FP8 within 0.036.
         for (heads, ring) in [(1, 2), (1, 3), (1, 4), (2, 2), (2, 1), (3, 1)] {
-            let exact = run(heads, ring, false)?;
+            let exact = at(Usp2dConfig::new(heads, ring, false)?)?;
             assert!(difference(&exact, &whole) < 0.02, "{}", case(heads, ring));
-            let packed = run(heads, ring, true)?;
+            let packed = at(Usp2dConfig::new(heads, ring, true)?)?;
             assert!(difference(&packed, &whole) < 0.05, "{} with FP8", case(heads, ring));
             assert_ne!(packed, exact, "FP8 transfers left the prediction as it was");
+            // Ring alone passes the same keys and values through host memory when asked.
+            if heads == 1 {
+                let hosted = at(Usp2dConfig::new(1, ring, false)?.through_host_memory()?)?;
+                assert_eq!(hosted, exact, "{} through host memory", case(heads, ring));
+            }
         }
     }
 
@@ -419,6 +427,42 @@ pub fn uneven_shares_match_one_rank(
         assert!(words.contains(&refusal), "{words}");
         assert_eq!(rows(&required)?, recorded, "a refused {exchange} pass was recorded");
         assert_eq!(at(None, config)?, ran, "{exchange} after a refused pass");
+    }
+
+    // INT8 attention is a method the exchange runs itself, and each rank reports it for
+    // every block. 181 tokens are enough for it. A head split hands a head its keys as
+    // one rank holds them but keeps the queries in the order of the ranks, and INT8
+    // scales small groups of query rows together, so a split rounds another way than
+    // one rank does and lands as near to exact attention.
+    let (cond, shape) = (prompt(38), DiffusionTensorShape::bchw(1, LATENT_CHANNELS, 26, 22));
+    let latent = values(shape.c * shape.h * shape.w, 3);
+    let exact = predict(None, &latent, shape, &cond)?;
+    let mut int8 = |config: Option<Usp2dConfig>| -> Result<_> {
+        let schedule = Arc::new(AttentionSchedule::parse(r#"{"dense": "ck_int8", "require": true}"#)?);
+        let mut context = AttentionStepContext::new(AttentionPrecisionPolicy::AutoExact, 1, 4);
+        context.schedule = Some(schedule.clone());
+        let _installed = context.install();
+        let prediction = predict(config, &latent, shape, &cond)?;
+        Ok((prediction, rows(&schedule)?))
+    };
+    let (one_rank, ran) = int8(None)?;
+    assert!(ran.len() == blocks && ran.iter().all(|row| row["actual"] == "ck_int8"), "{ran:?}");
+    let rounding = difference(&one_rank, &exact);
+    assert!(rounding > 0.0, "INT8 attention left the prediction as it was");
+    for (heads, ring) in [(2, 1), (3, 1), (1, 2), (1, 3), (2, 2)] {
+        let exchange = if ring > 1 { "ring" } else { "ulysses" };
+        let (split, ran) = int8(Some(Usp2dConfig::new(heads, ring, false)?))?;
+        let expected: Vec<_> = (0..blocks)
+            .map(|block| {
+                serde_json::json!({
+                    "step": 1, "block": block, "site": "self", "requested": "ck_int8",
+                    "actual": exchange, "kernel": "ck_int8", "reason": null,
+                })
+            })
+            .collect();
+        assert_eq!(ran, expected, "{heads} by {ring} ranks");
+        let apart = difference(&split, &exact);
+        assert!(apart < 2.0 * rounding.max(0.01), "{heads} by {ring} ranks: {apart}, one rank {rounding}");
     }
     Ok(())
 }

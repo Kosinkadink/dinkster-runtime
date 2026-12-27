@@ -301,9 +301,19 @@ pub(crate) fn runs_negative(cfg: f32) -> bool {
 }
 
 /// Called with the ranks a sample runs on, its split, and why the requested split or
-/// some offered ranks are not used (empty when they all are). A sample calls it once,
-/// and again when a `weights` split it reported runs another cut than its shares ask for
-/// or gives way to one rank.
+/// some offered ranks are not used (empty when they all are). The reason also says
+/// when the ranks of a required Ring split pass keys and values through host memory for
+/// want of a direct link. A sample calls it once, and again when a `weights` split it
+/// reported runs another cut than its shares ask for or gives way to one rank. A
+/// sequence split calls it again when the sample has run if the sample names an
+/// attention method without an attention schedule and the split's exchange has a
+/// kernel for it or is Ring. The reason is then the first report's and after it what
+/// the passes ran, which the plan made before the sample cannot say: "ck_int8
+/// attention ran in ring" when every exchange ran the method, "ck_int8 attention gave
+/// way to exact attention in ring: " and why when none did, and otherwise in how many
+/// of its attention calls the exchange ran it and why not in the others. Exact
+/// attention by request adds nothing. Under a schedule the attention report says for
+/// each block what ran.
 pub type DkDispatch = extern "C" fn(usize, *const c_char, *const c_char) -> bool;
 
 pub(crate) fn report_dispatch(
@@ -528,7 +538,9 @@ fn sampling_devices(spec: RankSpec) -> Result<Planned> {
 /// sample data is read. `spec` is JSON: `weights` as for `dk_host_admit`; `shapes`, the
 /// latent stream shapes in the model's order; `steps`; `cfg`; `strategy`, the requested
 /// split (prefix with `require:` to reject fallback and an outer `exact:N:` to
-/// require N devices, e.g. `exact:2:require:ring`; `weights` takes the relative share
+/// require N devices, e.g. `exact:2:require:ring`; a required `ring` or `ring_fp8` also
+/// runs on devices without a direct link, through host memory, which the reason then
+/// says; `weights` takes the relative share
 /// of each device's blocks after a colon, e.g. `weights:2,1`: required shares run the
 /// cut they name or the sample fails, and preferred shares may run a cut the devices'
 /// memory moved, which the sample's dispatch reason then names); `windows`, the window
