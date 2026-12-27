@@ -17,6 +17,7 @@ from .flux import (
     DinksterFluxVae,
     flux_route_supports,
 )
+from .memory import native_pool
 from .patcher import (
     DinksterBackend,
     DinksterClipTextEngine,
@@ -119,6 +120,7 @@ __all__ = [
     "flux_route_supports",
     "load_dinkster_model",
     "managed_grant",
+    "native_pool",
     "patch_dinkster_model",
     "qwen_image_route_supports",
     "sampling_ranks",
