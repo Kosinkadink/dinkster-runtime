@@ -641,23 +641,24 @@ pub type HostReclaimer = Arc<dyn Fn(usize) -> usize + Send + Sync>;
 /// A holder of device memory that can give some back when an allocation is refused or another
 /// user of the device asks for room.
 pub trait VramReclaimer: Send + Sync {
-    /// Frees about `bytes` and returns the bytes freed, `0` when it cannot right now. `idle`
+    /// Returns the bytes freed, `Ok(0)` when busy or out of room, and an error when
+    /// queued work failed. A failed wait must leave its allocation mapped. `idle`
     /// says no model is running on the backend, so memory that running code may hold addresses
     /// of can go too.
-    fn reclaim(&self, bytes: usize, idle: bool) -> usize;
+    fn reclaim(&self, bytes: usize, idle: bool) -> Result<usize>;
 
     /// Frees everything this holder has on the device when it is not running, and returns
     /// the bytes freed. Asked only after every holder has given what it can and stay able
     /// to run, and the request is still short; the holder comes back to the device the next
     /// time it runs.
-    fn give_way(&self) -> usize {
-        0
+    fn give_way(&self) -> Result<usize> {
+        Ok(0)
     }
 
     /// Frees dead idle scratch memory (such as an `IdleWorkspace` between calls) that costs
     /// zero PCIe reloads to discard. Asked before shrinking any model's resident weights.
-    fn reclaim_idle_scratch(&self) -> usize {
-        0
+    fn reclaim_idle_scratch(&self) -> Result<usize> {
+        Ok(0)
     }
 
     /// Device bytes this holder could give back right now while idle (either idle scratch
@@ -1837,24 +1838,33 @@ impl CudaBackend {
             extern "C" {
                 fn dk_cuda_graph_upload(ctx: *mut RawCudaCtx, exec: *mut c_void) -> i32;
             }
-            // CUDA otherwise allocates graph storage on first launch. Upload submits no
-            // kernels, so it alone can be retried without running a block twice. CUDA
-            // does not report the allocation size; ask for one pool page on refusal.
-            let upload = || unsafe { dk_cuda_graph_upload(self.raw.as_ptr(), graph.exec) };
-            let mut rc = upload();
-            // Every communication clique holds an exportable sequence buffer on each
-            // rank. Reclaim may synchronize a stream waiting for another rank.
-            if rc == -2
-                && self.pool.stats().held_for(PoolUse::Exportable) == 0
-                && self.pool.reclaim(self.pool.page_bytes(self), false, None) > 0
-            {
-                rc = upload();
-            }
-            if rc != 0 {
-                bail!("dk_cuda_graph_upload failed: {rc}");
-            }
+            self.upload_block_graph(|| unsafe {
+                dk_cuda_graph_upload(self.raw.as_ptr(), graph.exec)
+            })?;
         }
         self.launch_graph(graph)
+    }
+
+    #[cfg(any(dk_has_cuda_hal, test))]
+    fn upload_block_graph(&self, mut upload: impl FnMut() -> i32) -> Result<()> {
+        // Upload submits no kernels. Only it can be retried without executing twice.
+        // Every communication rank holds an exportable sequence buffer. Reclaim can
+        // synchronize a stream waiting for another rank, so skip it in that case.
+        let mut rc = upload();
+        if rc == -2 && self.pool.stats().held_for(PoolUse::Exportable) == 0 {
+            // CUDA does not report the allocation size. Ask for one pool page.
+            let freed = self
+                .pool
+                .reclaim(self.pool.page_bytes(self), false, None)
+                .map_err(|e| e.context("reclaim after CUDA graph upload ran out of memory"))?;
+            if freed > 0 {
+                rc = upload();
+            }
+        }
+        if rc != 0 {
+            bail!("dk_cuda_graph_upload failed: {rc}");
+        }
+        Ok(())
     }
 
     pub fn launch_graph(&self, graph: &CudaGraph) -> Result<()> {
@@ -2059,6 +2069,7 @@ pub struct VmmAllocation {
     req_bytes: usize,
     mapped_bytes: usize,
     span: PoolSpan,
+    failed_wait: bool,
 }
 
 unsafe impl Send for VmmAllocation {}
@@ -2077,6 +2088,7 @@ impl VmmAllocation {
             req_bytes: 0,
             mapped_bytes: 0,
             span: PoolSpan::empty(usage),
+            failed_wait: false,
         }
     }
 
@@ -2112,6 +2124,7 @@ impl VmmAllocation {
             req_bytes: bytes,
             mapped_bytes: mapped,
             span,
+            failed_wait: false,
         }
     }
 
@@ -2263,6 +2276,11 @@ impl VmmAllocation {
 
 impl Drop for VmmAllocation {
     fn drop(&mut self) {
+        if self.failed_wait && !self.is_unmapped() && self.backend.sync_all().is_err() {
+            // Queued work may still use the mapping. Keep its context alive too.
+            std::mem::forget(Arc::clone(&self.backend));
+            return;
+        }
         self.unmap();
     }
 }

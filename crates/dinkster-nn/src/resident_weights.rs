@@ -83,7 +83,12 @@ impl Shared {
                 self.backend.dma_stream(),
                 pinned,
             )?;
-            self.backend.sync_dma()?;
+            if let Err(e) = self.backend.sync_dma() {
+                // The device can still be writing the destination. Do not publish it
+                // as a valid host copy or free it while the transfer may be in flight.
+                std::mem::forget(buf);
+                return Err(e);
+            }
             st.host = Some(buf);
         }
         Ok(range.unmap_all())
@@ -115,14 +120,17 @@ impl Shared {
 }
 
 impl VramReclaimer for Shared {
-    fn reclaim(&self, _bytes: usize, _idle: bool) -> usize {
+    fn reclaim(&self, _bytes: usize, _idle: bool) -> Result<usize> {
         let Ok(mut st) = self.state.try_lock() else {
-            return 0;
+            return Ok(0);
         };
         if st.pins > 0 || !st.filled || self.backend.is_capturing_graph() {
-            return 0;
+            return Ok(0);
         }
-        self.unload(&mut st).unwrap_or(0)
+        match self.unload(&mut st) {
+            Err(e) if e.is::<UncountedHostCopy>() => Ok(0),
+            result => result.map_err(|e| e.context("unloading resident weights")),
+        }
     }
 }
 
