@@ -1977,6 +1977,38 @@ impl AdalnBackend {
             }
         }
 
+        if crate::lane_tap::enabled() {
+            let tensor = crate::lane_tap::numbered("t-emb-silu");
+            crate::lane_tap::note(
+                "time-rows",
+                &format!(
+                    "\"tensor\": \"{tensor}\", \"t\": {}",
+                    crate::lane_tap::json_f32(missing)
+                ),
+            )?;
+            crate::lane_tap::full(
+                &tensor,
+                "bf16",
+                &[m_rows, t_dim],
+                bytemuck::cast_slice(t_emb_silu_bf16.as_slice()),
+            )?;
+            for (name, values) in [
+                ("time_embedder.proj_in.weight", &w_in),
+                ("time_embedder.proj_in.bias", &b_in),
+                ("time_embedder.proj_out.weight", &w_out),
+                ("time_embedder.proj_out.bias", &b_out),
+            ] {
+                crate::lane_tap::note(
+                    "weight",
+                    &format!(
+                        "\"tensor\": \"{name}\", \"role\": \"used\", \"dtype\": \"f32\", \"elements\": {}, \"checksum\": {}",
+                        values.len(),
+                        crate::lane_tap::checksum(bytemuck::cast_slice(values.as_slice())),
+                    ),
+                )?;
+            }
+        }
+
         let out_dim = 18 * HIDDEN_SIZE;
         let align = |x: usize| (x + 255) & !255;
         let off_te = 0usize;
@@ -4292,6 +4324,16 @@ impl MiniMaxH3Model {
             s_ptr,
         );
 
+        let tapped = global_bi == 0 && crate::lane_tap::tapping();
+        if tapped {
+            crate::lane_tap::rows(
+                "attn-in-block0",
+                "bf16",
+                HIDDEN_SIZE,
+                &ws.download_vec::<u8>(wsl.off_norm, s_len * HIDDEN_SIZE * 2)?,
+            )?;
+        }
+
         // An active adapter writes its product into the output first and the layer adds its
         // own output to it before rounding.
         let qkv_epilogue = match hook_rt {
@@ -4350,6 +4392,13 @@ impl MiniMaxH3Model {
             0,
             s_ptr,
         );
+
+        if tapped {
+            let qkv = ws.download_vec::<u8>(wsl.off_qkv, s_len * QKV_DIM * 2)?;
+            for (part, name) in ["q-block0", "k-block0", "v-block0"].into_iter().enumerate() {
+                crate::lane_tap::columns(name, QKV_DIM, part * ATTN_INNER, ATTN_INNER, &qkv)?;
+            }
+        }
 
         let _ = (sigma, sol_sigma_start, sol_sigma_end, attn_cfg);
         if let Some(spans) = batched_lane_spans {
@@ -4482,6 +4531,15 @@ impl MiniMaxH3Model {
                 HEAD_DIM,
                 false,
                 s_ptr,
+            )?;
+        }
+
+        if tapped {
+            crate::lane_tap::rows(
+                "attn-block0",
+                "bf16",
+                ATTN_INNER,
+                &ws.download_vec::<u8>(wsl.off_attn, s_len * ATTN_INNER * 2)?,
             )?;
         }
 
@@ -5940,6 +5998,66 @@ impl MiniMaxH3Model {
         };
 
         let (block_mods, final_mods) = self.adaln.eval_step_mods(&be_lane, &unique_t)?;
+        let tap = if receive.is_none() && window.is_none() {
+            crate::lane_tap::begin_forward(geo.target_video_start)
+        } else {
+            None
+        };
+        if tap.is_some() {
+            let encoding = |spec: Option<&LinearSpec>| {
+                format!("{:?}", spec.map(|spec| &spec.encoding)).replace('"', "'")
+            };
+            crate::lane_tap::note(
+                "forward",
+                &format!(
+                    "\"sigma\": {sigma:e}, \"unique_t\": {}, \"seq_len\": {seq_len}, \"text_len\": {text_len}, \
+                     \"audio_start\": {}, \"video_start\": {}, \"seg_ids_checksum\": {}, \
+                     \"video_patch_proj\": \"{}\", \"audio_patch_proj\": \"{}\", \"video_out\": \"{}\", \
+                     \"audio_out\": \"{}\", \"block0_qkv_proj\": \"{}\", \"block0_out_proj\": \"{}\"",
+                    crate::lane_tap::json_f32(&unique_t),
+                    geo.target_audio_start,
+                    geo.target_video_start,
+                    crate::lane_tap::checksum(bytemuck::cast_slice(seg_ids.as_slice())),
+                    encoding(Some(&self.v_patch_spec)),
+                    encoding(self.a_patch_spec.as_ref()),
+                    encoding(Some(&self.v_out_spec)),
+                    encoding(self.a_out_spec.as_ref()),
+                    encoding(Some(&self.specs[0].qkv_proj)),
+                    encoding(Some(&self.specs[0].out_proj)),
+                ),
+            )?;
+            crate::lane_tap::full(
+                "in-video",
+                "f32",
+                &[VIDEO_CHANNELS, vid_t, orig_h, orig_w],
+                bytemuck::cast_slice(video_x),
+            )?;
+            crate::lane_tap::full(
+                "in-audio-carried",
+                "f32",
+                &[AUDIO_CHANNELS, 2, aud_t],
+                bytemuck::cast_slice(audio_carried),
+            )?;
+            crate::lane_tap::full(
+                "text-refined",
+                "bf16",
+                &[text_len, HIDDEN_SIZE],
+                refined_text_bf16,
+            )?;
+            let block0 = 6 * 3 * unique_t.len() * HIDDEN_SIZE;
+            crate::lane_tap::full(
+                "mods-block0",
+                "f32",
+                &[6, 3 * unique_t.len(), HIDDEN_SIZE],
+                bytemuck::cast_slice(&block_mods[..block0]),
+            )?;
+            crate::lane_tap::full(
+                "mods-final",
+                "f32",
+                &[2, unique_t.len(), HIDDEN_SIZE],
+                bytemuck::cast_slice(final_mods.as_slice()),
+            )?;
+        }
         ctx.ws.upload_slice(wsl.off_seg_ids, &seg_ids, stream)?;
         if !ctx.check_or_set_uploaded_key(cur_ws_ptr, gkey) {
             ctx.ws.upload_slice(wsl.off_cos, &geo.cos_tab, stream)?;
@@ -5972,10 +6090,18 @@ impl MiniMaxH3Model {
             },
         }
 
+        if tap.is_some() {
+            crate::lane_tap::rows(
+                "rows-embed",
+                "bf16",
+                HIDDEN_SIZE,
+                &ctx.ws.download_vec::<u8>(wsl.off_h, seq_len * HIDDEN_SIZE * 2)?,
+            )?;
+        }
         let _legacy_attn_guard = attn_cfg.install_fallback_guard_if_unset();
         let num_mod_segs = 3 * unique_t.len();
         let has_hooks = self.hook_rt.is_some() || !self.control_hooks.is_empty();
-        let graph_sig = if has_hooks {
+        let graph_sig = if has_hooks || crate::lane_tap::enabled() {
             None
         } else {
             Some(((seq_len as u64) << 16) | ((num_mod_segs as u64) << 2))
@@ -5988,7 +6114,7 @@ impl MiniMaxH3Model {
         self.streamer
             .run_all_in_context_pass(&guard, ctx, graph_sig, |bi, blob_ptr, be| unsafe {
                 let ws_ref = &*ws_ptr_raw;
-                Self::exec_one_block_on_state(
+                let block = Self::exec_one_block_on_state(
                     specs,
                     &wsl,
                     ws_ref,
@@ -6008,7 +6134,16 @@ impl MiniMaxH3Model {
                     1.0,
                     layout_ref,
                     attn_cfg,
-                )
+                );
+                if block.is_ok() && crate::lane_tap::tapping() && matches!(bi, 0 | 1 | 24 | 49) {
+                    crate::lane_tap::rows(
+                        &format!("rows-block{bi}"),
+                        "bf16",
+                        HIDDEN_SIZE,
+                        &ws_ref.download_vec::<u8>(wsl.off_h, seq_len * HIDDEN_SIZE * 2)?,
+                    )?;
+                }
+                block
             })?;
 
         if let Some(hand_on) = hand_on {
@@ -6047,6 +6182,21 @@ impl MiniMaxH3Model {
         } else {
             Vec::new()
         };
+        if tap.is_some() {
+            crate::lane_tap::full(
+                "pred-video",
+                "f32",
+                &[VIDEO_CHANNELS, vid_t, orig_h, orig_w],
+                bytemuck::cast_slice(vv.as_slice()),
+            )?;
+            crate::lane_tap::full(
+                "pred-audio",
+                "f32",
+                &[AUDIO_CHANNELS, 2, aud_t],
+                bytemuck::cast_slice(va.as_slice()),
+            )?;
+        }
+        drop(tap);
         guard.finish_pass(ctx)?;
         ctx.leave_workspace_idle();
         Ok(Some((vv, va)))

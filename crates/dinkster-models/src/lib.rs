@@ -7,6 +7,7 @@ pub mod dit_control;
 pub mod flux;
 pub mod host_demand;
 mod host_layout;
+mod lane_tap;
 pub mod image_backbones_ext;
 pub mod llm;
 pub mod ltx2;
