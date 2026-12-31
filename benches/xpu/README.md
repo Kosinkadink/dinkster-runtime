@@ -1,15 +1,18 @@
 # Intel XPU end-to-end parity
 
+This is an experimental [Rust runtime](../../README.md) benchmark. For normal
+Python inference, follow [Dinkster](https://github.com/Kosinkadink/Dinkster).
+To inspect the [saved results](../results/xpu/parity_and_perf.json) you do not
+need the test hardware. From the repository root, check the replay arguments
+with `python3 benches/xpu/e2e_replay.py --help`.
+
 `e2e_replay.py` scores the `--no-default-features --features xpu` build of `dinkster-cli`
-against FP32 ComfyUI and against CUDA on identical inputs, as the merge gate of
-comfy-vibe-station#2332 reads
-([ruling](https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7588907549)).
+against FP32 ComfyUI and against CUDA on identical inputs.
 The result is `benches/results/xpu/parity_and_perf.json`.
 
 ## Inputs
 
-The inputs are the captures every backend of #2332 scores against
-([method](https://github.com/Kosinkadink/comfy-vibe-station/issues/2332#issuecomment-7559334139)).
+Use the same captures for every backend.
 ComfyUI `40a0d32` ran each family once on the CPU in FP32 (seed 42, 4 Euler steps) and
 recorded the start latent, the conditioning the model received, the sigmas and every step's
 denoised latent into `<refs>/<family>/ref.safetensors` and `ref_meta.json`. The CUDA side is
@@ -45,6 +48,13 @@ the same replay on an RTX PRO 6000 (RipperPC), so XPU, CUDA and ComfyUI see the 
   XPU against CUDA on the 4-step latent, and execution times.
 
 ## Reproduce
+
+The commands below are templates from the original test machine. Replace
+angle-bracket placeholders before running them. Use the Intel GPU toolchain
+and driver, Rust, Python with NumPy and safetensors, and matching captures.
+`tools/gpu-claim` belongs to the original shared host, not this checkout. On a
+dedicated machine omit the `G=` line and `$G` prefix. Put `target/release` on
+your `PATH` for commands that invoke `dinkster-cli` by name.
 
 ```bash
 cargo build --release -p dinkster-cli --no-default-features --features xpu

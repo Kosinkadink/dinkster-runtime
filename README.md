@@ -1,6 +1,45 @@
-# dinkster-runtime
+# Dinkster's experimental Rust runtime
 
-`dinkster-runtime` runs inference for diffusion, audio-video, vision, VAE and language models in Rust. The native engine runs without PyTorch. Some Python integrations use PyTorch tensors.
+For the editor and released Python/PyTorch inference path, follow
+[Dinkster](https://github.com/Kosinkadink/Dinkster). You do not need to compile
+this repository to run Dinkster.
+
+Use this workspace to develop native kernels, run a standalone inference
+daemon or reproduce a Rust benchmark. The native engine runs without PyTorch.
+Some integrations use PyTorch tensors through the [Python bridge](python/dinkster_runtime/).
+The measurements below describe particular builds and hardware, not expected
+performance or output equivalence in the released application.
+
+## Try the CLI without a GPU
+
+Install stable Rust with Cargo and a C/C++ build toolchain. From the repository
+root, build the command parser without the default CUDA feature:
+
+```sh
+cargo run --locked -p dinkster-cli --no-default-features -- --help
+```
+
+Look for `serve`, `bench-worker` and `verify-parity`. This check needs no
+weights. It does not test GPU execution. For a model run, use a build for your
+device, supply your own weights and match the reference inputs to the workload.
+
+## Choose a build
+
+For NVIDIA builds, install the CUDA toolkit with `nvcc` and a compatible driver.
+Set `DK_CUDA_ARCH` for your GPU or use the multi-architecture build below.
+The wheel builder requires Python 3.10+ and the compiled library and CLI.
+
+```sh
+DK_CUDA_FATBIN=1 cargo build --locked --release -p dinkster-ffi -p dinkster-cli
+python3 scripts/build_wheel.py --out-dir dist --no-cargo-build
+```
+
+Run `./target/release/dinkster-cli serve --help` to inspect device and memory
+options. The daemon speaks a binary protocol, not the Dinkster editor API.
+See the [Intel XPU replay guide](benches/xpu/README.md) for a separate backend.
+
+<details>
+<summary>Weight formats, kernels and workspace architecture</summary>
 
 It loads `.safetensors`, `.gguf` v2/v3 (including Unsloth Dynamic 2.0 `K`-quants and `IQ4_NL`/`IQ4_XS` `i`-quants), and safe weights-only PyTorch `.ckpt` / `.pt` / `.pth` archives directly into zero-`cudaMalloc` CUDA Driver VMM physical pages, supporting per-layer mixed precision (`FP32`, `BF16`, `FP16`, `FP8 E4M3` + `SVD`, Blackwell `MXFP8`, `INT8 ConvRot`, `W4A8 ConvRot` + `SVD`, `NVFP4` + `SVD`, `GGUF`, and heterogeneous `MixedSiblings`) within a single checkpoint.
 
@@ -22,7 +61,7 @@ It loads `.safetensors`, `.gguf` v2/v3 (including Unsloth Dynamic 2.0 `K`-quants
 - `crates/dinkster-ffi` & `python/dinkster_runtime` -- Zero-dependency `ctypes` C-ABI zero-copy GPU device-pointer `ModelPatcher` bridge and multi-connection `DKSV` v1 daemon client (`clone_connection`, `WireTensor.from_cuda_ipc`, `diffusion_step`, `diffusion_sample` with streaming `on_progress`, `encode_text`, `encode_vision`, `cancel`, `park_models`, `unload_models`, `trim_host_cache`, `set_vram_budget`) passing PyTorch CUDA pointers across processes with `0` wire payload bytes.
 - `crates/dinkster-cli` -- Multi-Workflow Multi-GPU persistent binary-framed socket daemon (`serve/{mod,wire,cluster}.rs` backed by `DaemonCluster`, `SharedArchiveRegistry`, budget-aware LRU co-residency, cache-affinity GPU routing, zero-duplication Solo + Multi-GPU Gang lease arbitration, and `CUgraph`-safe inter-step & intra-step `op='cancel'`), offline 4-bit + `SVDQuant` quantizer (`quantize`), parity verifier (`verify-parity`), and benchmark suites (`bench-worker`, `bench-sweep`, `bench-ltx2`, `bench-llm`, `bench-unet`, `bench-flux`, `bench-wan`, `bench-multigpu`, `bench-quant4`, `bench-models`).
 
----
+</details>
 
 ## Measured Performance & Numerical Parity (RTX PRO 6000 Blackwell, `8 GiB -> 96 GiB`)
 
@@ -118,17 +157,13 @@ It loads `.safetensors`, `.gguf` v2/v3 (including Unsloth Dynamic 2.0 `K`-quants
 
 Raw benchmark and parity JSON records are stored in `benches/results/`.
 
-## Building, Packaging, & Running
+## CUDA examples
+
+These are separate examples for the release build. The first starts a local
+Unix socket server. The second requires the H3 weights and matching reference
+noise. Inspect `bench-worker --help` before selecting variants and paths.
 
 ```bash
-# Single-arch release build (defaults to DK_CUDA_ARCH=sm_120) or full multi-arch fatbin (sm_80..sm_120a + PTX):
-cargo build --release --workspace
-DK_CUDA_FATBIN=1 cargo build --release -p dinkster-ffi -p dinkster-cli
-cargo test --release --workspace
-
-# Package universal ABI-stable py3-none-* Python wheel:
-python3 scripts/build_wheel.py --out-dir dist --no-cargo-build
-
 # Launch persistent multi-workflow multi-GPU binary-framed inference daemon:
 ./target/release/dinkster-cli serve --unix-socket /tmp/dinkster.sock --budget-gib 24 --devices auto
 
