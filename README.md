@@ -10,18 +10,23 @@ Some integrations use PyTorch tensors through the [Python bridge](python/dinkste
 The measurements below describe particular builds and hardware, not expected
 performance or output equivalence in the released application.
 
-## Try the CLI without a GPU
+## Run an SD1.5 UNet on CUDA
 
-Install stable Rust with Cargo and a C/C++ build toolchain. From the repository
-root, build the command parser without the default CUDA feature:
+On Linux, install stable Rust with Cargo, a C/C++ toolchain, the CUDA toolkit
+with `nvcc` on `PATH` and a compatible NVIDIA driver. From the repository
+root, replace `sm_120` with your GPU architecture and set the path to a
+local Stable Diffusion 1.5 checkpoint. This example uses CUDA 13.2 on an
+RTX PRO 6000 Blackwell.
 
 ```sh
-cargo run --locked -p dinkster-cli --no-default-features -- --help
+DK_CUDA_ARCH=sm_120 cargo build --locked --release -p dinkster-cli
+./target/release/dinkster-cli bench-unet \
+  --ckpt-path /path/to/v1-5-pruned-emaonly.safetensors \
+  --budget-gib 8 --steps 3 --batch-n 1 --out-json sd15.json
 ```
 
-Look for `serve`, `bench-worker` and `verify-parity`. This check needs no
-weights. It does not test GPU execution. For a model run, use a build for your
-device, supply your own weights and match the reference inputs to the workload.
+Check `sd15.json` for the model load and forward-pass timings. This benchmark
+uses synthetic inputs and real weights. It does not generate an image.
 
 ## Choose a build
 
