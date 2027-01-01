@@ -2919,7 +2919,7 @@ constexpr int kMaxHeur = 16;
 
 // Whether products of this type exclude algorithms that sum the inputs in parts.
 static bool sums_whole(int dtype_code) {
-    return dtype_code == 9 || dtype_code == 4;
+    return dtype_code == 9 || dtype_code == 4 || dtype_code == 6;
 }
 
 // Describes the product `key` names in `plan` and asks the library for its algorithms:
@@ -3019,9 +3019,9 @@ static bool query_plan(
     if (st == CUBLAS_STATUS_SUCCESS && sums_whole(dtype_code) && !in_parts) {
         // A column tile can otherwise round partial sums to BF16 or change
         // the order of FP32 additions when the available scratch space changes.
-        // An FP8 product can otherwise sum in parts at some row counts and not
-        // at others, so a row's output would change with the rows multiplied
-        // beside it.
+        // An FP8 or MXFP8 product can otherwise sum in parts at some row counts
+        // and not at others, so a row's output would change with the rows
+        // multiplied beside it.
         const uint32_t mask = CUBLASLT_REDUCTION_SCHEME_NONE;
         st = lt.pref_set_attr(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &mask, sizeof(mask));
     }
